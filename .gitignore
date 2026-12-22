@@ -1,0 +1,21 @@
+# Build artifacts
+web/node_modules/
+web/dist/
+src-tauri/target/
+src-tauri/gen/
+MarkLens.app/
+dist-linux/
+dist-windows/
+.build/
+
+# OS & editor files
+.DS_Store
+*.log
+*.swp
+*.swo
+
+# Local data / runtime outputs
+*.db
+*.db-wal
+*.db-shm
+*.pdf

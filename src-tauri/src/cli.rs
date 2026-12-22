@@ -1,0 +1,637 @@
+use crate::mcp;
+use crate::vectordb::embedder::{EmbedderProvider, FolderRule};
+use crate::vectordb::store::{SearchFilter, SearchMode};
+use crate::vectordb::{default_app_data_dir, open_in_desktop_app, VectorEngine};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+const SUBCOMMANDS: &[&str] = &[
+    "mcp",
+    "status",
+    "index",
+    "reindex",
+    "search",
+    "related",
+    "read",
+    "list",
+    "tags",
+    "remove",
+    "compact",
+    "config",
+    "open",
+    "mcp-config",
+];
+
+pub fn build_mcp_client_config(data_dir: Option<&Path>) -> Value {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "marklens".to_string());
+    let mut args = Vec::new();
+    let mut cli_parts = vec![shell_quote(&exe_path)];
+    if let Some(dir) = data_dir {
+        let ds = dir.to_string_lossy().to_string();
+        args.push("--data-dir".to_string());
+        args.push(ds.clone());
+        cli_parts.push("--data-dir".to_string());
+        cli_parts.push(shell_quote(&ds));
+    }
+    args.push("mcp".to_string());
+    cli_parts.push("mcp".to_string());
+
+    let db_path = data_dir
+        .map(|d| d.join("vectors.db"))
+        .unwrap_or_else(|| default_app_data_dir().join("vectors.db"))
+        .to_string_lossy()
+        .to_string();
+
+    let server_obj = json!({
+        "mcpServers": {
+            "marklens": {
+                "command": exe_path,
+                "args": args
+            }
+        }
+    });
+    let mcp_json = serde_json::to_string_pretty(&server_obj).unwrap_or_default();
+
+    json!({
+        "command": exe_path,
+        "args": args,
+        "dbPath": db_path,
+        "mcpServers": server_obj["mcpServers"],
+        "mcpJson": mcp_json,
+        "cliCommand": cli_parts.join(" ")
+    })
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '\\')) {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+}
+
+/// Inspect process args. Returns `Some(exit_code)` when a CLI/MCP subcommand ran,
+/// or `None` when the desktop GUI should launch normally.
+pub fn try_run_cli() -> Option<i32> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.is_empty() {
+        return None;
+    }
+    if raw_args[0].starts_with("-psn_") {
+        return None;
+    }
+
+    // Parse optional leading `--data-dir <path>`
+    let mut data_dir_override: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        if raw_args[idx] == "--data-dir" && idx + 1 < raw_args.len() {
+            data_dir_override = Some(PathBuf::from(&raw_args[idx + 1]));
+            idx += 2;
+        } else if let Some(val) = raw_args[idx].strip_prefix("--data-dir=") {
+            data_dir_override = Some(PathBuf::from(val));
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    if idx >= raw_args.len() {
+        if let Some(d) = data_dir_override {
+            std::env::set_var("MARKLENS_DATA_DIR", d);
+        }
+        return None;
+    }
+
+    let first = raw_args[idx].as_str();
+    if matches!(first, "--help" | "-h" | "help") {
+        print_help();
+        return Some(0);
+    }
+    if matches!(first, "--version" | "-V") {
+        println!("marklens {}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
+
+    if !SUBCOMMANDS.contains(&first) {
+        if let Some(d) = data_dir_override {
+            std::env::set_var("MARKLENS_DATA_DIR", d);
+        }
+        return None;
+    }
+
+    let sub_args = &raw_args[(idx + 1)..];
+    let resolved_data_dir = data_dir_override.clone().unwrap_or_else(default_app_data_dir);
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error starting async runtime: {e}");
+            return Some(1);
+        }
+    };
+
+    let code = rt.block_on(async move {
+        match run_subcommand(first, sub_args, data_dir_override, resolved_data_dir).await {
+            Ok(()) => 0,
+            Err(msg) => {
+                eprintln!("Error: {msg}");
+                1
+            }
+        }
+    });
+    Some(code)
+}
+
+pub fn print_help() {
+    println!(
+        "MarkLens {} — Markdown Editor, Viewer, PDF Exporter, CLI & MCP Server
+
+USAGE:
+  marklens [FILE]                        Launch desktop GUI (optionally opening FILE)
+  marklens [--data-dir DIR] <COMMAND>
+
+COMMANDS:
+  mcp                                    Run stdio JSON-RPC 2.0 MCP server (12 tools)
+  mcp-config [--client generic|claude|cursor|codex]
+                                         Print ready-to-paste MCP client config
+  status [--json]                        Show Vector DB stats, rules & collections
+  index <PATH> [OPTIONS]                 Index a folder or single file
+    --collection <NAME>                  Assign a logical collection name
+    --include-ext <a,b>                  Override extensions (e.g. md,txt or *)
+    --exclude-ext <a,b>                  Exclude extensions
+    --include-glob <a,b>                 Include glob patterns
+    --exclude-glob <a,b>                 Exclude glob patterns (e.g. draft*,Archive/**)
+    --file / --force / --no-reindex / --json
+  reindex [--folder P] [--collection C] [--json]
+  search <QUERY...> [--mode hybrid|exact|semantic] [--top-k N] [--folder P] [--collection C] [--tag T] [--ext E] [--content] [--json]
+  related <PATH> [--top-k N] [--folder P] [--collection C] [--json]
+  read <PATH> [--start-line N] [--end-line N] [--heading H] [--outline] [--json]
+  list [--folder P] [--collection C] [--tag T] [--ext E] [--query Q] [--limit N] [--json]
+  tags [--folder P] [--collection C] [--json]
+  remove <FOLDER> [--no-prune] [--json]
+  compact [--json]                       Reclaim unused SQLite disk space (VACUUM)
+  config [--provider fast_local_hash|onnx_multilingual|local_http]
+         [--include-ext a,b] [--exclude-ext a,b] [--exclude-glob a,b]
+         [--endpoint URL] [--model NAME] [--json]
+  open <PATH>                            Open file in MarkLens desktop GUI",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+async fn run_subcommand(
+    cmd: &str,
+    args: &[String],
+    data_dir_override: Option<PathBuf>,
+    data_dir: PathBuf,
+) -> Result<(), String> {
+    if cmd == "mcp-config" {
+        let client = flag_val(args, "--client").unwrap_or_else(|| "generic".to_string());
+        let cfg = build_mcp_client_config(data_dir_override.as_deref());
+        match client.to_ascii_lowercase().as_str() {
+            "codex" => {
+                let command = cfg["command"].as_str().unwrap_or("marklens");
+                let a = cfg["args"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| format!("\"{s}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|| "\"mcp\"".to_string());
+                println!("[mcp_servers.marklens]\ncommand = \"{command}\"\nargs = [{a}]");
+            }
+            _ => {
+                println!("{}", cfg["mcpJson"].as_str().unwrap_or("{}"));
+            }
+        }
+        return Ok(());
+    }
+
+    if cmd == "open" {
+        let path = positional(args)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Usage: marklens open <PATH>".to_string())?;
+        let opened = open_in_desktop_app(&path)?;
+        println!("Opened: {opened}");
+        return Ok(());
+    }
+
+    let engine = VectorEngine::new(data_dir)?;
+    let as_json = has_flag(args, "--json");
+
+    match cmd {
+        "mcp" => mcp::run_stdio_server(engine).await,
+        "status" => {
+            let st = engine.status()?;
+            if as_json {
+                print_json(&st)?;
+            } else {
+                println!("Database:   {}", st.stats.db_path);
+                println!("Size:       {}", format_bytes(st.stats.db_size_bytes));
+                println!("Documents:  {} ({} chunks)", st.stats.document_count, st.stats.chunk_count);
+                println!("Engine:     {:?} ({})", st.stats.config.provider, st.stats.config.model_id());
+                println!("Global ext: {}", st.stats.config.indexed_extensions.join(", "));
+                if !st.stats.folder_rules.is_empty() {
+                    println!("Folders:");
+                    for r in &st.stats.folder_rules {
+                        let col = if r.collection.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [@{}]", r.collection)
+                        };
+                        println!("  - {}{}", r.path, col);
+                    }
+                }
+                if !st.stats.standalone_files.is_empty() {
+                    println!("Standalone files: {}", st.stats.standalone_files.len());
+                }
+            }
+            Ok(())
+        }
+        "index" => {
+            let target = positional(args)
+                .into_iter()
+                .next()
+                .ok_or_else(|| "Usage: marklens index <PATH> [OPTIONS]".to_string())?;
+            let p = Path::new(&target);
+            let is_file = has_flag(args, "--file") || p.is_file();
+            if is_file {
+                let force = has_flag(args, "--force");
+                let st = engine.index_single_file_ad_hoc(p, force).await?;
+                if as_json {
+                    print_json(&st)?;
+                } else {
+                    println!("Indexed file: {} (total docs: {})", target, st.stats.document_count);
+                }
+                return Ok(());
+            }
+            if !p.is_dir() {
+                return Err(format!("Path does not exist: {target}"));
+            }
+            let canon = std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .to_string();
+            let existing = engine
+                .status()?
+                .stats
+                .folder_rules
+                .into_iter()
+                .find(|r| r.path == canon || r.path == target);
+            let mut rule = existing.unwrap_or_else(|| FolderRule::new(canon.clone()));
+            rule.path = canon.clone();
+            if let Some(col) = flag_val(args, "--collection") {
+                rule.collection = col;
+            }
+            if let Some(v) = flag_csv(args, "--include-ext") {
+                rule.include_extensions = v;
+            }
+            if let Some(v) = flag_csv(args, "--exclude-ext") {
+                rule.exclude_extensions = v;
+            }
+            if let Some(v) = flag_csv(args, "--include-glob") {
+                rule.include_patterns = v;
+            }
+            if let Some(v) = flag_csv(args, "--exclude-glob") {
+                rule.exclude_patterns = v;
+            }
+            let st = engine.update_folder_rule(rule)?;
+            if has_flag(args, "--no-reindex") {
+                if as_json {
+                    print_json(&st)?;
+                } else {
+                    println!("Saved rule for: {canon}");
+                }
+            } else {
+                let summary = engine
+                    .reindex_with_progress(Some(&canon), None, |_| {})
+                    .await?;
+                if as_json {
+                    print_json(&summary)?;
+                } else {
+                    println!(
+                        "Indexed {} ({} updated, {} unchanged, {} pruned) — total docs: {}",
+                        canon, summary.indexed, summary.skipped, summary.pruned, summary.stats.document_count
+                    );
+                }
+            }
+            Ok(())
+        }
+        "reindex" => {
+            let folder = flag_val(args, "--folder");
+            let collection = flag_val(args, "--collection");
+            let summary = engine
+                .reindex_with_progress(folder.as_deref(), collection.as_deref(), |_| {})
+                .await?;
+            if as_json {
+                print_json(&summary)?;
+            } else {
+                println!(
+                    "Reindexed: {} updated, {} unchanged, {} pruned — total docs: {} ({} chunks)",
+                    summary.indexed,
+                    summary.skipped,
+                    summary.pruned,
+                    summary.stats.document_count,
+                    summary.stats.chunk_count
+                );
+            }
+            Ok(())
+        }
+        "search" => {
+            let query = positional(args).join(" ");
+            if query.trim().is_empty() {
+                return Err("Usage: marklens search <QUERY>".to_string());
+            }
+            let top_k = flag_val(args, "--top-k")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10);
+            let mode = match flag_val(args, "--mode")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "exact" => SearchMode::Exact,
+                "semantic" => SearchMode::Semantic,
+                _ => SearchMode::Hybrid,
+            };
+            let filter = SearchFilter {
+                folder: flag_val(args, "--folder"),
+                collection: flag_val(args, "--collection"),
+                tag: flag_val(args, "--tag"),
+                extension: flag_val(args, "--ext"),
+                include_content: has_flag(args, "--content"),
+                mode,
+            };
+            let hits = engine.search_filtered(&query, top_k, filter).await?;
+            if as_json {
+                print_json(&json!({ "query": query, "count": hits.len(), "results": hits }))?;
+            } else if hits.is_empty() {
+                println!("No matches found.");
+            } else {
+                for (i, h) in hits.iter().enumerate() {
+                    println!(
+                        "{}. [{}] {} — {} (L{}-L{})\n   {}\n   {}",
+                        i + 1,
+                        if h.semantic_score > 0.0 {
+                            format!("{:.0}%", h.semantic_score * 100.0)
+                        } else {
+                            format!("{:.3}", h.score)
+                        },
+                        h.title,
+                        h.heading,
+                        h.start_line,
+                        h.end_line,
+                        h.path,
+                        h.snippet
+                    );
+                }
+            }
+            Ok(())
+        }
+        "related" => {
+            let path = positional(args)
+                .into_iter()
+                .next()
+                .ok_or_else(|| "Usage: marklens related <PATH>".to_string())?;
+            let top_k = flag_val(args, "--top-k")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(8);
+            let filter = SearchFilter {
+                folder: flag_val(args, "--folder"),
+                collection: flag_val(args, "--collection"),
+                ..Default::default()
+            };
+            let docs = engine.related_filtered(&path, None, top_k, filter).await?;
+            if as_json {
+                print_json(&json!({ "count": docs.len(), "results": docs }))?;
+            } else {
+                for d in docs {
+                    println!("- [{:.0}%] {} ({}) — {}", d.score * 100.0, d.title, d.heading, d.path);
+                }
+            }
+            Ok(())
+        }
+        "read" => {
+            let path = positional(args)
+                .into_iter()
+                .next()
+                .ok_or_else(|| "Usage: marklens read <PATH>".to_string())?;
+            let start_line = flag_val(args, "--start-line").and_then(|s| s.parse::<usize>().ok());
+            let end_line = flag_val(args, "--end-line").and_then(|s| s.parse::<usize>().ok());
+            let heading = flag_val(args, "--heading");
+            let outline_only = has_flag(args, "--outline");
+            let doc = engine.read_document_slice(
+                &path,
+                start_line,
+                end_line,
+                heading.as_deref(),
+                outline_only,
+            )?;
+            if as_json {
+                print_json(&doc)?;
+            } else if outline_only {
+                println!("{} ({} lines)", doc.title, doc.total_lines);
+                for h in doc.outline {
+                    println!("  {} {} (L{}-L{})", "#".repeat(h.level), h.heading, h.start_line, h.end_line);
+                }
+            } else if let Some(c) = doc.content {
+                println!("{c}");
+            }
+            Ok(())
+        }
+        "list" => {
+            let filter = SearchFilter {
+                folder: flag_val(args, "--folder"),
+                collection: flag_val(args, "--collection"),
+                tag: flag_val(args, "--tag"),
+                extension: flag_val(args, "--ext"),
+                include_content: false,
+                mode: SearchMode::Hybrid,
+            };
+            let query = flag_val(args, "--query");
+            let limit = flag_val(args, "--limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100);
+            let docs = engine.list_documents(filter, query.as_deref(), limit, 0)?;
+            if as_json {
+                print_json(&json!({ "count": docs.len(), "documents": docs }))?;
+            } else {
+                for d in docs {
+                    println!("- {} ({} chunks) — {}", d.title, d.chunk_count, d.path);
+                }
+            }
+            Ok(())
+        }
+        "tags" => {
+            let filter = SearchFilter {
+                folder: flag_val(args, "--folder"),
+                collection: flag_val(args, "--collection"),
+                ..Default::default()
+            };
+            let tags = engine.list_tags(filter)?;
+            if as_json {
+                print_json(&json!({ "count": tags.len(), "tags": tags }))?;
+            } else {
+                for t in tags {
+                    println!("#{:<24} {}", t.tag, t.count);
+                }
+            }
+            Ok(())
+        }
+        "remove" => {
+            let folder = positional(args)
+                .into_iter()
+                .next()
+                .ok_or_else(|| "Usage: marklens remove <FOLDER>".to_string())?;
+            let prune = !has_flag(args, "--no-prune");
+            let (st, pruned) = engine.remove_folder_with_prune(folder, prune)?;
+            if as_json {
+                print_json(&json!({ "pruned": pruned, "status": st }))?;
+            } else {
+                println!("Removed folder (pruned {} docs). Remaining: {}", pruned, st.stats.document_count);
+            }
+            Ok(())
+        }
+        "compact" => {
+            let st = engine.compact().await?;
+            if as_json {
+                print_json(&st)?;
+            } else {
+                println!(
+                    "Compacted database: {} ({} docs, {} chunks)",
+                    format_bytes(st.stats.db_size_bytes),
+                    st.stats.document_count,
+                    st.stats.chunk_count
+                );
+            }
+            Ok(())
+        }
+        "config" => {
+            let mut cfg = engine.status()?.stats.config;
+            if let Some(p) = flag_val(args, "--provider") {
+                cfg.provider = match p.trim().to_ascii_lowercase().as_str() {
+                    "fast_local_hash" | "local" | "hash" => EmbedderProvider::FastLocalHash,
+                    "onnx_multilingual" | "onnx" => EmbedderProvider::OnnxMultilingual,
+                    "local_http" | "http" => EmbedderProvider::LocalHttp,
+                    other => return Err(format!("Unknown provider: {other}")),
+                };
+            }
+            if let Some(v) = flag_csv(args, "--include-ext") {
+                cfg.indexed_extensions = v;
+            }
+            if let Some(v) = flag_csv(args, "--exclude-ext") {
+                cfg.exclude_extensions = v;
+            }
+            if let Some(v) = flag_csv(args, "--exclude-glob") {
+                cfg.exclude_patterns = v;
+            }
+            if let Some(v) = flag_val(args, "--endpoint") {
+                cfg.endpoint_url = v;
+            }
+            if let Some(v) = flag_val(args, "--model") {
+                cfg.model_name = v;
+            }
+            let st = engine.update_config(cfg)?;
+            if as_json {
+                print_json(&st)?;
+            } else {
+                println!("Updated config. Provider: {:?}, Extensions: {}", st.stats.config.provider, st.stats.config.indexed_extensions.join(", "));
+            }
+            Ok(())
+        }
+        _ => Err(format!("Unknown command: {cmd}")),
+    }
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+    let s = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
+    println!("{s}");
+    Ok(())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kb = bytes as f64 / 1024.0;
+    if kb < 1024.0 {
+        return format!("{kb:.1} KB");
+    }
+    let mb = kb / 1024.0;
+    if mb < 1024.0 {
+        return format!("{mb:.1} MB");
+    }
+    format!("{:.2} GB", mb / 1024.0)
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn flag_val(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return Some(args[i + 1].clone());
+        }
+        if let Some(v) = args[i].strip_prefix(&prefix) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn flag_csv(args: &[String], flag: &str) -> Option<Vec<String>> {
+    flag_val(args, flag).map(|raw| {
+        raw.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+fn positional(args: &[String]) -> Vec<String> {
+    let value_flags = [
+        "--collection",
+        "--include-ext",
+        "--exclude-ext",
+        "--include-glob",
+        "--exclude-glob",
+        "--folder",
+        "--tag",
+        "--ext",
+        "--mode",
+        "--query",
+        "--top-k",
+        "--start-line",
+        "--end-line",
+        "--heading",
+        "--limit",
+        "--provider",
+        "--endpoint",
+        "--model",
+        "--client",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}

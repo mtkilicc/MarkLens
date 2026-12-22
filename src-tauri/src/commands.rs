@@ -1,0 +1,377 @@
+use crate::cli::build_mcp_client_config;
+use crate::navigator::{
+    list_directory_entries, resolve_link, resolve_wikilink, reveal_in_file_manager,
+    scan_folder_tree, DirEntryNode, FolderTreeNode, LinkResolution,
+};
+use crate::pdf::{export_html_to_pdf_with_fonts, PdfExportResult};
+use crate::vectordb::embedder::{EmbedderConfig, FolderRule};
+use crate::vectordb::store::{RelatedDoc, SearchFilter, SearchMode, SearchResult};
+use crate::vectordb::{VectorEngine, VectorStatus};
+use crate::watcher::FileWatcher;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
+
+#[derive(Default)]
+pub struct AppState {
+    pub active_base_dir: Mutex<Option<PathBuf>>,
+    pub pending_open_files: Mutex<Vec<String>>,
+    pub watcher: FileWatcher,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadFileResponse {
+    pub path: String,
+    pub name: String,
+    pub base_dir: String,
+    pub content: String,
+}
+
+#[tauri::command]
+pub fn read_markdown_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ReadFileResponse, String> {
+    let p = PathBuf::from(&path);
+    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+    let content = std::fs::read_to_string(&canon).map_err(|e| format!("Failed to read file: {e}"))?;
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Untitled.md")
+        .to_string();
+    let base_dir = canon
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Ok(mut b) = state.active_base_dir.lock() {
+        *b = Some(base_dir.clone());
+    }
+    state.watcher.watch(app, &canon, &content);
+
+    Ok(ReadFileResponse {
+        path: canon.to_string_lossy().to_string(),
+        name,
+        base_dir: base_dir.to_string_lossy().to_string(),
+        content,
+    })
+}
+
+#[tauri::command]
+pub fn save_markdown_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vector: State<'_, VectorEngine>,
+    path: String,
+    content: String,
+) -> Result<ReadFileResponse, String> {
+    let p = PathBuf::from(&path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    state.watcher.mark_self_save(&content);
+    std::fs::write(&p, content.as_bytes()).map_err(|e| format!("Failed to save file: {e}"))?;
+    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Untitled.md")
+        .to_string();
+    let base_dir = canon
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Ok(mut b) = state.active_base_dir.lock() {
+        *b = Some(base_dir.clone());
+    }
+    state.watcher.watch(app, &canon, &content);
+
+    // Auto-reindex in background if file sits inside an indexed Vector DB folder
+    if vector.is_path_in_indexed_folders(&canon) {
+        let ve = vector.inner().clone();
+        let target = canon.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = ve.index_single_file(&target).await;
+        });
+    }
+
+    Ok(ReadFileResponse {
+        path: canon.to_string_lossy().to_string(),
+        name,
+        base_dir: base_dir.to_string_lossy().to_string(),
+        content,
+    })
+}
+
+#[tauri::command]
+pub fn consume_pending_files(state: State<'_, AppState>) -> Vec<String> {
+    if let Ok(mut q) = state.pending_open_files.lock() {
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+pub fn scan_folder(path: String) -> FolderTreeNode {
+    scan_folder_tree(Path::new(&path), 3, 400)
+}
+
+#[tauri::command]
+pub fn list_dir_entries(path: String) -> Vec<DirEntryNode> {
+    list_directory_entries(Path::new(&path))
+}
+
+#[tauri::command]
+pub fn get_parent_dir(path: String) -> Option<String> {
+    let p = PathBuf::from(&path);
+    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+    canon
+        .parent()
+        .filter(|par| *par != canon.as_path())
+        .map(|par| par.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn resolve_md_link(href: String, base_dir: Option<String>) -> LinkResolution {
+    resolve_link(&href, base_dir.as_deref().map(Path::new))
+}
+
+#[tauri::command]
+pub fn resolve_md_wikilink(target: String, base_dir: Option<String>) -> LinkResolution {
+    resolve_wikilink(&target, base_dir.as_deref().map(Path::new))
+}
+
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    reveal_in_file_manager(Path::new(&path))
+}
+
+#[tauri::command]
+pub async fn export_pdf_file(
+    app: AppHandle,
+    html: String,
+    output_path: String,
+) -> Result<PdfExportResult, String> {
+    let out = PathBuf::from(output_path);
+    let mut fonts_dir = app.path().resource_dir().ok().map(|d| d.join("fonts"));
+    if fonts_dir.as_deref().map(|p| !p.is_dir()).unwrap_or(true) {
+        let exe_fonts = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("../Resources/fonts")));
+        if exe_fonts.as_deref().map(|p| p.is_dir()).unwrap_or(false) {
+            fonts_dir = exe_fonts;
+        } else {
+            fonts_dir = None;
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        export_html_to_pdf_with_fonts(&html, &out, fonts_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pick_markdown_file(app: AppHandle) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("Markdown", &["md", "markdown", "mdx", "mkd", "mdown", "txt"])
+            .blocking_pick_file();
+        picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let picked = app.dialog().file().blocking_pick_folder();
+        picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pick_save_path(
+    app: AppHandle,
+    default_name: Option<String>,
+    default_dir: Option<String>,
+    filter_name: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut builder = app.dialog().file();
+        if let Some(dir) = default_dir.filter(|s| !s.is_empty()) {
+            builder = builder.set_directory(dir);
+        }
+        if let Some(name) = default_name.filter(|s| !s.is_empty()) {
+            builder = builder.set_file_name(name);
+        }
+        if let (Some(fname), Some(exts)) = (filter_name, extensions) {
+            let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+            if !ext_refs.is_empty() {
+                builder = builder.add_filter(fname, &ext_refs);
+            }
+        }
+        let picked = builder.blocking_save_file();
+        picked.and_then(|fp| fp.into_path().ok().map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_external(app: AppHandle, target: String) -> Result<(), String> {
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        app.opener()
+            .open_url(&target, None::<&str>)
+            .map_err(|e| e.to_string())
+    } else {
+        app.opener()
+            .open_path(&target, None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub fn save_html_file(html: String, output_path: String) -> Result<String, String> {
+    let p = PathBuf::from(&output_path);
+    std::fs::write(&p, html.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(output_path)
+}
+
+#[tauri::command]
+pub fn get_home_dir() -> String {
+    dirs::home_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+// ---------- Vector DB commands ----------
+
+#[tauri::command]
+pub fn vector_get_status(vector: State<'_, VectorEngine>) -> Result<VectorStatus, String> {
+    vector.status()
+}
+
+#[tauri::command]
+pub fn vector_update_config(
+    vector: State<'_, VectorEngine>,
+    config: EmbedderConfig,
+) -> Result<VectorStatus, String> {
+    vector.update_config(config)
+}
+
+#[tauri::command]
+pub fn vector_add_folder(
+    vector: State<'_, VectorEngine>,
+    folder: String,
+) -> Result<VectorStatus, String> {
+    vector.add_folder(folder)
+}
+
+#[tauri::command]
+pub fn vector_update_folder_rule(
+    vector: State<'_, VectorEngine>,
+    rule: FolderRule,
+) -> Result<VectorStatus, String> {
+    vector.update_folder_rule(rule)
+}
+
+#[tauri::command]
+pub fn vector_remove_folder(
+    vector: State<'_, VectorEngine>,
+    folder: String,
+) -> Result<VectorStatus, String> {
+    vector.remove_folder(folder)
+}
+
+#[tauri::command]
+pub async fn vector_reindex(
+    app: AppHandle,
+    vector: State<'_, VectorEngine>,
+) -> Result<VectorStatus, String> {
+    vector.reindex_all(app).await
+}
+
+#[tauri::command]
+pub fn vector_cancel_reindex(vector: State<'_, VectorEngine>) {
+    vector.cancel_reindex();
+}
+
+#[tauri::command]
+pub async fn vector_compact(vector: State<'_, VectorEngine>) -> Result<VectorStatus, String> {
+    vector.compact().await
+}
+
+#[tauri::command]
+pub async fn vector_init_onnx(vector: State<'_, VectorEngine>) -> Result<VectorStatus, String> {
+    vector.init_onnx().await
+}
+
+#[tauri::command]
+pub async fn vector_search(
+    vector: State<'_, VectorEngine>,
+    query: String,
+    top_k: Option<usize>,
+    folder: Option<String>,
+    collection: Option<String>,
+    tag: Option<String>,
+    extension: Option<String>,
+    mode: Option<SearchMode>,
+) -> Result<Vec<SearchResult>, String> {
+    let filter = SearchFilter {
+        folder,
+        collection,
+        tag,
+        extension,
+        include_content: false,
+        mode: mode.unwrap_or_default(),
+    };
+    vector
+        .search_filtered(&query, top_k.unwrap_or(15), filter)
+        .await
+}
+
+#[tauri::command]
+pub fn vector_get_mcp_config(vector: State<'_, VectorEngine>) -> Result<serde_json::Value, String> {
+    let custom_dir = std::env::var("MARKLENS_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut cfg = build_mcp_client_config(custom_dir.as_deref());
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert(
+            "dbPath".to_string(),
+            serde_json::Value::String(vector.data_dir().join("vectors.db").to_string_lossy().to_string()),
+        );
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn vector_related(
+    vector: State<'_, VectorEngine>,
+    path: String,
+    content_preview: Option<String>,
+    top_k: Option<usize>,
+) -> Result<Vec<RelatedDoc>, String> {
+    vector
+        .related(&path, content_preview.as_deref(), top_k.unwrap_or(8))
+        .await
+}

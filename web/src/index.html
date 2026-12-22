@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' mdlocal: http://mdlocal.localhost asset: http://asset.localhost data: https:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; frame-src 'none';">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MarkLens</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="app" class="app mode-split sidebar-closed">
+    <!-- Top Toolbar -->
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <button id="btn-sidebar" class="icon-btn" title="Toggle Sidebar (⌘B)" aria-label="Toggle Sidebar">☰</button>
+        <button id="btn-back" class="icon-btn" title="Back (⌘[)" aria-label="Back" disabled>←</button>
+        <button id="btn-forward" class="icon-btn" title="Forward (⌘])" aria-label="Forward" disabled>→</button>
+        <div class="doc-title-wrap">
+          <span id="doc-title" class="doc-title">Untitled.md</span>
+          <span id="dirty-dot" class="dirty-dot hidden" title="Unsaved changes">●</span>
+        </div>
+      </div>
+
+      <div class="toolbar-center">
+        <div class="segmented" role="group" aria-label="View Mode">
+          <button id="mode-edit" data-mode="edit" title="Edit Only (⌘1)">Edit</button>
+          <button id="mode-split" data-mode="split" class="active" title="Split Edit + View (⌘2)">Split</button>
+          <button id="mode-view" data-mode="view" title="View Only (⌘3)">View</button>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <button id="btn-a4" class="text-btn" title="Toggle A4 Page Preview (⇧⌘P)">A4</button>
+        <button id="btn-search-vec" class="icon-btn" title="Vector Search (⇧⌘K)" aria-label="Vector Search">✦</button>
+        <button id="btn-sync" class="icon-btn active" title="Scroll Sync (⇧⌘L)" aria-label="Toggle Scroll Sync">⇅</button>
+        <button id="btn-find" class="icon-btn" title="Find (⌘F)" aria-label="Find">⌕</button>
+        <button id="btn-theme" class="icon-btn" title="Toggle Dark / Light Mode (⇧⌘T · ⌥Click: System)" aria-label="Toggle Theme">☾</button>
+        <button id="btn-export-pdf" class="text-btn primary-pill" title="Export real A4 PDF next to .md (⌥⌘E / ⇧⌘E)">PDF</button>
+      </div>
+    </header>
+
+    <!-- External disk change banner -->
+    <div id="external-banner" class="banner hidden">
+      <span id="external-banner-text">This file changed on disk.</span>
+      <div class="banner-actions">
+        <button id="btn-reload-disk" class="banner-btn primary">Reload from Disk</button>
+        <button id="btn-keep-local" class="banner-btn">Keep Local</button>
+      </div>
+    </div>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Collapsible Sidebar (4 Tabs: TOC | Files | Search | Related) -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-tabs">
+          <button id="tab-toc" class="sidebar-tab active" data-tab="toc">TOC</button>
+          <button id="tab-files" class="sidebar-tab" data-tab="files">Files</button>
+          <button id="tab-search" class="sidebar-tab" data-tab="search">Search</button>
+          <button id="tab-related" class="sidebar-tab" data-tab="related">Related</button>
+        </div>
+
+        <div id="sidebar-toc" class="sidebar-panel"></div>
+
+        <!-- Pinned Lazy Files Explorer Tab -->
+        <div id="sidebar-files" class="sidebar-panel sidebar-files-panel hidden">
+          <div class="explorer-header">
+            <button id="btn-explorer-up" class="explorer-icon-btn" title="Parent folder" aria-label="Parent folder">↑</button>
+            <span id="explorer-root-label" class="explorer-root-label" title="">No folder</span>
+            <button id="btn-explorer-pick" class="explorer-icon-btn" title="Open folder as root" aria-label="Pick folder">📁</button>
+            <button id="btn-explorer-refresh" class="explorer-icon-btn" title="Refresh" aria-label="Refresh">↻</button>
+          </div>
+          <div id="explorer-tree" class="explorer-tree"></div>
+        </div>
+
+        <!-- Hybrid Vector DB Search Tab -->
+        <div id="sidebar-search" class="sidebar-panel sidebar-search-panel hidden">
+          <div class="vec-search-bar">
+            <span class="vec-search-icon" aria-hidden="true">⌕</span>
+            <input id="vec-query" type="text" placeholder="Search notes…" autocomplete="off" spellcheck="false">
+            <button id="btn-vec-clear" class="vec-clear-btn hidden" title="Clear" aria-label="Clear search">×</button>
+          </div>
+          <div class="vec-mode-bar" role="group" aria-label="Search mode">
+            <button type="button" class="vec-mode-btn active" data-search-mode="hybrid" title="Combined keyword + vector ranking">Hybrid</button>
+            <button type="button" class="vec-mode-btn" data-search-mode="exact" title="Exact keyword / &quot;quoted phrase&quot; match (instant)">Exact</button>
+            <button type="button" class="vec-mode-btn" data-search-mode="semantic" title="Pure vector similarity ranking">Semantic</button>
+          </div>
+          <div id="vec-semantic-hint" class="vec-semantic-hint hidden">Tip: Switch Embedding Engine to ONNX or Local Endpoint for conceptual synonym matching.</div>
+          <div class="vec-scope-row">
+            <select id="vec-scope" class="vec-scope-select" aria-label="Search scope" title="Limit search to a folder or collection"></select>
+            <button id="btn-vec-scope-pick" class="explorer-icon-btn" title="Pick any subfolder to search inside…" aria-label="Pick folder scope">📁</button>
+            <button id="btn-vec-scope-clear" class="explorer-icon-btn hidden" title="Clear folder limit (All indexed)" aria-label="Clear scope">×</button>
+          </div>
+
+          <div id="vec-results-meta" class="vec-results-meta hidden"></div>
+          <div id="vec-results" class="vec-results">
+            <div class="vec-empty">Add a folder below and index to search across your notes.</div>
+          </div>
+
+          <details id="vec-settings" class="vec-settings" open>
+            <summary class="vec-settings-summary">
+              <span class="vec-summary-left">
+                <span class="vec-summary-chevron">▸</span>
+                <span>Vector DB</span>
+              </span>
+              <span id="vec-count-badge" class="vec-badge">0 docs</span>
+            </summary>
+            <div class="vec-settings-body">
+              <div class="vec-folder-actions">
+                <button id="btn-vec-add-folder" class="small-btn">+ Folder</button>
+                <button id="btn-vec-add-docs" class="small-btn">+ Documents</button>
+                <button id="btn-vec-reindex" class="small-btn primary">Re-index</button>
+              </div>
+              <div id="vec-progress" class="vec-progress hidden">
+                <div class="vec-progress-track"><div id="vec-progress-bar" class="vec-progress-bar"></div></div>
+                <div id="vec-progress-text" class="vec-progress-text">Indexing…</div>
+              </div>
+
+              <div id="vec-folders" class="vec-folders"></div>
+
+              <div class="vec-divider"></div>
+
+              <div class="vec-section-title">Global Rules</div>
+              <div class="vec-chip-row" id="vec-ext-chips" role="group" aria-label="Quick Extensions">
+                <button type="button" class="ext-chip" data-ext="md">md</button>
+                <button type="button" class="ext-chip" data-ext="txt">txt</button>
+                <button type="button" class="ext-chip" data-ext="markdown">markdown</button>
+                <button type="button" class="ext-chip" data-ext="mdx">mdx</button>
+                <button type="button" class="ext-chip" data-ext="*" title="All text files (excludes known binaries)">*</button>
+              </div>
+
+              <label class="vec-label" for="vec-extensions">Include Extensions</label>
+              <input id="vec-extensions" type="text" class="vec-input" value="md" placeholder="md, txt (or * for text files)">
+
+              <label class="vec-label" for="vec-exclude-exts">Exclude Extensions</label>
+              <input id="vec-exclude-exts" type="text" class="vec-input" value="" placeholder="e.g. log, bak, tmp">
+
+              <label class="vec-label" for="vec-exclude-patterns">Exclude Globs</label>
+              <input id="vec-exclude-patterns" type="text" class="vec-input" value="" placeholder=".git, node_modules, draft*, Archive/**">
+
+              <div class="vec-divider"></div>
+
+              <label class="vec-label" for="vec-provider">Embedding Engine</label>
+              <select id="vec-provider" class="vec-select">
+                <option value="fast_local_hash">Fast Local (Zero Download, Offline)</option>
+                <option value="onnx_multilingual">Offline Multilingual ONNX (TR/EN, E5-Small)</option>
+                <option value="local_http">Local Endpoint (oMLX / Ollama / OpenAI-compat)</option>
+              </select>
+
+              <div id="vec-onnx-box" class="vec-subbox hidden">
+                <div class="vec-hint">First run caches MultilingualE5Small locally inside app data (~118 MB). Zero data leaves your machine.</div>
+                <button id="btn-vec-init-onnx" class="small-btn">Load / Download ONNX Model</button>
+              </div>
+
+              <div id="vec-http-box" class="vec-subbox hidden">
+                <label class="vec-label" for="vec-endpoint">Endpoint URL</label>
+                <input id="vec-endpoint" type="text" class="vec-input" placeholder="http://127.0.0.1:8000/v1/embeddings">
+                <label class="vec-label" for="vec-model">Model Name</label>
+                <input id="vec-model" type="text" class="vec-input" placeholder="text-embedding-3-small">
+                <label class="vec-label" for="vec-apikey">API Key (optional)</label>
+                <input id="vec-apikey" type="password" class="vec-input" placeholder="Optional bearer token">
+                <button id="btn-vec-save-cfg" class="small-btn">Save Endpoint</button>
+              </div>
+
+              <div class="vec-divider"></div>
+              <div class="vec-storage-row">
+                <span id="vec-db-size" class="vec-storage-label">DB: 0 B</span>
+                <button id="btn-vec-compact" class="small-btn" title="Reclaim unused SQLite disk space (VACUUM)">Compact</button>
+              </div>
+              <div class="vec-divider"></div>
+              <div class="vec-section-title">MCP &amp; CLI</div>
+              <div class="vec-mcp-box">
+                <code class="vec-mcp-cmd" title="Use with Claude Desktop, Cursor, Claude Code, Codex, or Antigravity">marklens mcp</code>
+                <button id="btn-copy-mcp" class="small-btn" title="Copy mcpServers JSON configuration for AI clients">Copy MCP Config</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- Semantically Related Notes Tab -->
+        <div id="sidebar-related" class="sidebar-panel hidden">
+          <div class="vec-related-header">
+            <span>Similar Notes</span>
+            <button id="btn-related-refresh" class="small-btn">Refresh</button>
+          </div>
+          <div id="vec-related-list" class="vec-results">
+            <div class="vec-empty">Index a folder in the Search tab to discover related notes automatically.</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Split Panes -->
+      <main id="panes" class="panes">
+        <section id="pane-edit" class="pane pane-edit" aria-label="Editor"></section>
+        <div id="divider" class="divider" role="separator" aria-orientation="vertical" title="Drag to resize · Double-click to reset"></div>
+        <section id="pane-view" class="pane pane-view" aria-label="Preview">
+          <article id="preview" class="markdown-body"></article>
+        </section>
+      </main>
+    </div>
+
+    <!-- Status Bar -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span id="status-path" class="status-path"></span>
+      </div>
+      <div class="status-right">
+        <span id="status-vec">Vec: 0</span>
+        <span id="status-stats">0 words · 0 lines</span>
+        <span id="status-zoom">100%</span>
+        <span id="status-theme">System</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Mermaid Zoom Lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Diagram Preview">
+    <div class="lightbox-toolbar">
+      <span class="lightbox-title">Diagram</span>
+      <div>
+        <button id="lb-zoom-out" class="lb-btn">−</button>
+        <button id="lb-zoom-reset" class="lb-btn">100%</button>
+        <button id="lb-zoom-in" class="lb-btn">+</button>
+        <button id="lb-close" class="lb-btn primary">Close</button>
+      </div>
+    </div>
+    <div id="lightbox-content" class="lightbox-content"></div>
+  </div>
+
+  <!-- Toast (supports optional action button, e.g. Open PDF) -->
+  <div id="toast" class="toast hidden">
+    <span id="toast-msg"></span>
+    <button id="toast-action" class="toast-action hidden"></button>
+  </div>
+
+  <script src="mermaid.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
