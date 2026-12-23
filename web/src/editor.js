@@ -3,7 +3,7 @@ import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLi
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { search, searchKeymap, openSearchPanel } from '@codemirror/search';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { yaml } from '@codemirror/lang-yaml';
+import { yamlFrontmatter } from '@codemirror/lang-yaml';
 import { languages } from '@codemirror/language-data';
 import { syntaxHighlighting, defaultHighlightStyle, bracketMatching, HighlightStyle } from '@codemirror/language';
 import { oneDark } from '@codemirror/theme-one-dark';
@@ -96,8 +96,9 @@ export function createEditor(parent, { onChange, onScroll, theme = 'light' }) {
       history(),
       search({ top: true }),
       EditorView.lineWrapping,
-      markdown({ base: markdownLanguage, codeLanguages: languages }),
-      yaml(),
+      yamlFrontmatter({
+        content: markdown({ base: markdownLanguage, codeLanguages: languages }),
+      }),
       themeComp.of(themeExtension(theme)),
       readOnlyComp.of(EditorState.readOnly.of(false)),
       keymap.of([
@@ -144,7 +145,7 @@ export function createEditor(parent, { onChange, onScroll, theme = 'light' }) {
       const lineNum = zeroBasedLine + 1;
       if (lineNum < 1 || lineNum > view.state.doc.lines) return false;
       const line = view.state.doc.line(lineNum);
-      const m = line.text.match(/^(\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\])/);
+      const m = line.text.match(/^((?:\s*>\s*)*\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\])/);
       if (!m) return false;
       const replacement = m[2].toLowerCase() === 'x' ? ' ' : 'x';
       const from = line.from + m[1].length;

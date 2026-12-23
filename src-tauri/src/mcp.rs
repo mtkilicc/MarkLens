@@ -48,6 +48,13 @@ pub async fn run_stdio_server(engine: VectorEngine) -> Result<(), String> {
 }
 
 pub async fn handle_rpc_request(engine: &VectorEngine, req: Value) -> Option<Value> {
+    if !req.is_object() {
+        return Some(err_response(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected a JSON object",
+        ));
+    }
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -358,12 +365,18 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
                 .unwrap_or(10);
             let mode = match opt_str(&args, "mode")
                 .unwrap_or_default()
+                .trim()
                 .to_ascii_lowercase()
                 .as_str()
             {
+                "" | "hybrid" => SearchMode::Hybrid,
                 "exact" => SearchMode::Exact,
                 "semantic" => SearchMode::Semantic,
-                _ => SearchMode::Hybrid,
+                other => {
+                    return Err(format!(
+                        "Unknown search mode: {other}. Expected hybrid, exact, or semantic."
+                    ))
+                }
             };
             let filter = SearchFilter {
                 folder: opt_str(&args, "folder"),
@@ -424,6 +437,10 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
         }
         "marklens_read_document" => {
             let path = req_str(&args, "path")?;
+            let p = Path::new(&path);
+            if !engine.is_allowed_resource_path(p) {
+                return Err("Path is not indexed or inside any indexed MarkLens folder.".to_string());
+            }
             let start_line = args.get("startLine").and_then(Value::as_u64).map(|n| n as usize);
             let end_line = args.get("endLine").and_then(Value::as_u64).map(|n| n as usize);
             let heading = opt_str(&args, "heading");
@@ -831,6 +848,45 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("handbook"));
+
+        // 8. Security & validation checks: non-object JSON-RPC, unindexed read_document, invalid search mode
+        let bad_rpc = handle_rpc_request(&engine, json!(42)).await.unwrap();
+        assert_eq!(bad_rpc["error"]["code"], -32600);
+
+        let outside_file = base.join("outside_secret.md");
+        std::fs::write(&outside_file, "SECRET_OUTSIDE_CONTENT").unwrap();
+        let blocked_read = handle_rpc_request(
+            &engine,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "marklens_read_document",
+                    "arguments": { "path": outside_file.to_string_lossy() }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_read["result"]["isError"], true);
+        assert!(!blocked_read.to_string().contains("SECRET_OUTSIDE_CONTENT"));
+
+        let bad_mode = handle_rpc_request(
+            &engine,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "marklens_search",
+                    "arguments": { "query": "vector", "mode": "invalid_mode" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_mode["result"]["isError"], true);
 
         let _ = std::fs::remove_dir_all(&base);
     }

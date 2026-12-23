@@ -83,29 +83,43 @@ pub fn try_run_cli() -> Option<i32> {
         return None;
     }
 
-    // Parse optional leading `--data-dir <path>`
+    // Parse optional `--data-dir <path>` anywhere in argv (respecting `--`)
     let mut data_dir_override: Option<PathBuf> = None;
-    let mut idx = 0usize;
-    while idx < raw_args.len() {
-        if raw_args[idx] == "--data-dir" && idx + 1 < raw_args.len() {
-            data_dir_override = Some(PathBuf::from(&raw_args[idx + 1]));
-            idx += 2;
-        } else if let Some(val) = raw_args[idx].strip_prefix("--data-dir=") {
-            data_dir_override = Some(PathBuf::from(val));
-            idx += 1;
-        } else {
-            break;
+    let mut cleaned: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if !after_double_dash && a == "--" {
+            after_double_dash = true;
+            cleaned.push(raw_args[i].clone());
+            i += 1;
+            continue;
         }
+        if !after_double_dash && a == "--data-dir" && i + 1 < raw_args.len() {
+            data_dir_override = Some(PathBuf::from(&raw_args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if !after_double_dash {
+            if let Some(val) = a.strip_prefix("--data-dir=") {
+                data_dir_override = Some(PathBuf::from(val));
+                i += 1;
+                continue;
+            }
+        }
+        cleaned.push(raw_args[i].clone());
+        i += 1;
     }
 
-    if idx >= raw_args.len() {
+    if cleaned.is_empty() {
         if let Some(d) = data_dir_override {
             std::env::set_var("MARKLENS_DATA_DIR", d);
         }
         return None;
     }
 
-    let first = raw_args[idx].as_str();
+    let first = cleaned[0].as_str();
     if matches!(first, "--help" | "-h" | "help") {
         print_help();
         return Some(0);
@@ -122,7 +136,7 @@ pub fn try_run_cli() -> Option<i32> {
         return None;
     }
 
-    let sub_args = &raw_args[(idx + 1)..];
+    let sub_args = &cleaned[1..];
     let resolved_data_dir = data_dir_override.clone().unwrap_or_else(default_app_data_dir);
 
     let rt = match tokio::runtime::Runtime::new() {
@@ -353,12 +367,18 @@ async fn run_subcommand(
                 .unwrap_or(10);
             let mode = match flag_val(args, "--mode")
                 .unwrap_or_default()
+                .trim()
                 .to_ascii_lowercase()
                 .as_str()
             {
+                "" | "hybrid" => SearchMode::Hybrid,
                 "exact" => SearchMode::Exact,
                 "semantic" => SearchMode::Semantic,
-                _ => SearchMode::Hybrid,
+                other => {
+                    return Err(format!(
+                        "Unknown search mode: {other}. Expected hybrid, exact, or semantic."
+                    ))
+                }
             };
             let filter = SearchFilter {
                 folder: flag_val(args, "--folder"),
@@ -598,6 +618,7 @@ fn flag_csv(args: &[String], flag: &str) -> Option<Vec<String>> {
 
 fn positional(args: &[String]) -> Vec<String> {
     let value_flags = [
+        "--data-dir",
         "--collection",
         "--include-ext",
         "--exclude-ext",
@@ -622,11 +643,17 @@ fn positional(args: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        if a == "--" {
+            for rest in &args[(i + 1)..] {
+                out.push(rest.clone());
+            }
+            break;
+        }
         if value_flags.contains(&a) {
             i += 2;
             continue;
         }
-        if a.starts_with("--") {
+        if a.starts_with("--") && a.as_bytes().get(2).is_some_and(|b| b.is_ascii_alphabetic()) {
             i += 1;
             continue;
         }
@@ -634,4 +661,24 @@ fn positional(args: &[String]) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positional_preserves_dashes_and_double_dash_terminator() {
+        let args: Vec<String> = ["---", "--mode", "exact", "--data-dir", "/tmp/db"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(positional(&args), vec!["---"]);
+
+        let args2: Vec<String> = ["--mode", "exact", "--", "--literal-query"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(positional(&args2), vec!["--literal-query"]);
+    }
 }

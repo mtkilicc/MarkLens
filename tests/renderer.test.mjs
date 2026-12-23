@@ -237,3 +237,14 @@ updated: 2026-12-23
   assert.ok(out.headings[4].id.includes('güvenlik') && out.headings[4].id.includes('bulguları'), `Unexpected slug: ${out.headings[4].id}`);
   assert.match(out.html, new RegExp(`id="${out.headings[4].id}"`));
 });
+
+test('Mid-paragraph inline $$...$$ and TOC inline math text render cleanly', () => {
+  const input = `## Formula $E = mc^2$ and \`code\`
+
+Single-line inline $$a+b$$ inside text.
+`;
+  const out = render(input);
+  assert.equal(out.headings[0].text, 'Formula E = mc^2 and code');
+  assert.match(out.html, /class="katex"/);
+  assert.doesNotMatch(out.html, /\$\$|\$a\+b/);
+});

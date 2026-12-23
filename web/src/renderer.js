@@ -217,7 +217,26 @@ function isValidMathDelim(state, pos) {
 
 function katexInlineRule(state, silent) {
   if (state.src[state.pos] !== '$') return false;
-  if (state.src[state.pos + 1] === '$') return false;
+  if (state.src[state.pos + 1] === '$') {
+    const start = state.pos + 2;
+    let match = start;
+    while ((match = state.src.indexOf('$$', match)) !== -1) {
+      let backslashes = 0;
+      let b = match - 1;
+      while (b >= 0 && state.src[b] === '\\') { backslashes++; b--; }
+      if (backslashes % 2 === 1) { match += 2; continue; }
+      const content = state.src.slice(start, match).trim();
+      if (!content || content.includes('\n\n')) return false;
+      if (!silent) {
+        const token = state.push('math_inline', 'math', 0);
+        token.markup = '$$';
+        token.content = content;
+      }
+      state.pos = match + 2;
+      return true;
+    }
+    return false;
+  }
   const openCheck = isValidMathDelim(state, state.pos);
   if (!openCheck.canOpen) return false;
 
@@ -499,7 +518,7 @@ function createMarkdownRenderer() {
         const inlineTok = tokens[i + 1];
         const plainText = inlineTok?.children?.length
           ? inlineTok.children
-              .filter((c) => c.type === 'text' || c.type === 'code_inline')
+              .filter((c) => c.type === 'text' || c.type === 'code_inline' || c.type === 'math_inline')
               .map((c) => c.content)
               .join('')
               .trim()

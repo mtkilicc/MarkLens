@@ -47,6 +47,8 @@ const state = {
   vecSearchMode: 'hybrid',
   vecIndexing: false,
   vecLastSignature: '',
+  vecSearchSeq: 0,
+  vecRuleDirty: false,
   explorerRoot: '',
   explorerFilter: '',
   explorerNotice: '',
@@ -208,9 +210,23 @@ function updateStats(text) {
   statusStatsEl.textContent = `${words} words · ${lines} lines`;
 }
 
+function renderEmptyMessage(container, message) {
+  if (!container) return;
+  const el = document.createElement('div');
+  el.className = 'vec-empty';
+  el.textContent = String(message ?? '');
+  container.replaceChildren(el);
+}
+
+function confirmDiscardIfDirty(actionLabel = 'leave this document') {
+  if (!state.dirty) return true;
+  return window.confirm(`You have unsaved changes in "${state.title || 'Untitled.md'}". Discard changes and ${actionLabel}?`);
+}
+
 // ---------- Document Load / Save / Navigate ----------
-async function openDocumentPath(path, { pushHistory = true, jumpToLine = null } = {}) {
+async function openDocumentPath(path, { pushHistory = true, jumpToLine = null, force = false } = {}) {
   if (!isTauri()) return;
+  if (!force && !confirmDiscardIfDirty('open another file')) return;
   try {
     const res = await invoke('read_markdown_file', { path });
     if (pushHistory && state.filePath && state.filePath !== res.path) {
@@ -230,6 +246,12 @@ async function openDocumentPath(path, { pushHistory = true, jumpToLine = null } 
     editor.setContent(res.content, { preserveView: false });
     updateStats(res.content);
     doRender(res.content);
+
+    // Reset preview scroll position cleanly when loading a new document
+    const resetUntil = performance.now() + 180;
+    state.suppressViewScrollUntil = resetUntil;
+    state.suppressEditScrollUntil = resetUntil;
+    paneView.scrollTop = 0;
 
     // Keep explorerRoot pinned when opening files inside it; expand ancestors cleanly
     if (!state.explorerRoot || !isPathInside(res.path, state.explorerRoot)) {
@@ -253,7 +275,8 @@ async function openDocumentPath(path, { pushHistory = true, jumpToLine = null } 
   }
 }
 
-function newBlankDocument() {
+function newBlankDocument({ force = false } = {}) {
+  if (!force && !confirmDiscardIfDirty('create a new document')) return;
   state.filePath = '';
   state.baseDir = '';
   state.title = 'Untitled.md';
@@ -265,11 +288,16 @@ function newBlankDocument() {
   editor.setContent('# Untitled\n\n', { preserveView: false });
   updateStats('# Untitled\n\n');
   doRender('# Untitled\n\n');
+  const resetUntil = performance.now() + 180;
+  state.suppressViewScrollUntil = resetUntil;
+  state.suppressEditScrollUntil = resetUntil;
+  paneView.scrollTop = 0;
 }
 
 async function promptOpenFile() {
+  if (!confirmDiscardIfDirty('open another file')) return;
   const path = await openFileDialog();
-  if (path) await openDocumentPath(path);
+  if (path) await openDocumentPath(path, { force: true });
 }
 
 async function saveDocument(forceSaveAs = false) {
@@ -302,17 +330,19 @@ async function saveDocument(forceSaveAs = false) {
 }
 
 async function goBack() {
+  if (!state.historyBack.length) return;
+  if (!confirmDiscardIfDirty('go back')) return;
   const prev = state.historyBack.pop();
-  if (!prev) return;
   if (state.filePath) state.historyForward.push(state.filePath);
-  await openDocumentPath(prev, { pushHistory: false });
+  await openDocumentPath(prev, { pushHistory: false, force: true });
 }
 
 async function goForward() {
+  if (!state.historyForward.length) return;
+  if (!confirmDiscardIfDirty('go forward')) return;
   const next = state.historyForward.pop();
-  if (!next) return;
   if (state.filePath) state.historyBack.push(state.filePath);
-  await openDocumentPath(next, { pushHistory: false });
+  await openDocumentPath(next, { pushHistory: false, force: true });
 }
 
 // ---------- Real Multi-Page A4 PDF & HTML Export ----------
@@ -755,7 +785,7 @@ async function handleResolution(res) {
 // ---------- Lightbox ----------
 function openLightbox(svgHtml) {
   state.lbScale = 1.0;
-  lightboxContentEl.innerHTML = `<div class="lb-stage" id="lb-stage">${svgHtml}</div>`;
+  lightboxContentEl.innerHTML = `<div class="lb-stage${state.a4Mode ? ' light-paper' : ''}" id="lb-stage">${svgHtml}</div>`;
   lightboxEl.classList.remove('hidden');
 }
 function updateLightboxScale() {
@@ -836,8 +866,8 @@ function expandAncestorsForFile(filePath, rootPath) {
 
 function findPreviewHeading(id, line) {
   if (id) {
-    const hs = previewEl.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]');
-    for (const el of hs) {
+    const targets = previewEl.querySelectorAll('[id]');
+    for (const el of targets) {
       if (el.id === id) return el;
     }
   }
@@ -890,7 +920,7 @@ function scheduleTocActiveSync() {
         }
       }
     } else {
-      const topLine = Math.floor(editor.getTopVisibleLineFloat()) + 1;
+      const topLine = Math.floor(editor.getTopVisibleLineFloat() + 0.15);
       for (const h of state.headings) {
         if (h.line <= topLine) active = h;
         else break;
@@ -910,7 +940,8 @@ function jumpToHeading({ id = '', line = null } = {}) {
   }
   const el = findPreviewHeading(resolvedId, resolvedLine);
   if (resolvedLine == null && el) {
-    const attrLine = Number(el.getAttribute('data-line'));
+    const lineNode = el.hasAttribute('data-line') ? el : el.closest('[data-line]');
+    const attrLine = lineNode ? Number(lineNode.getAttribute('data-line')) : NaN;
     if (Number.isFinite(attrLine)) resolvedLine = attrLine;
   }
   if (!resolvedId && Number.isFinite(resolvedLine)) {
@@ -1213,6 +1244,7 @@ function buildFolderRow(entry, { isExpanded, chev, onToggle }) {
 }
 
 function renderFilteredNodes(items, container, query) {
+  const seqSnapshot = state.explorerRenderSeq;
   const frag = document.createDocumentFragment();
   if (!items.length) {
     const empty = document.createElement('div');
@@ -1242,9 +1274,25 @@ function renderFilteredNodes(items, container, query) {
           const nowCollapsed = children.classList.toggle('collapsed');
           const nextExp = !nowCollapsed;
           chev.textContent = nextExp ? '▾' : '▸';
-          if (nextExp && !loaded) {
-            loaded = true;
-            await renderDirChildren(entry.path, children, { seq: state.explorerRenderSeq });
+          if (nextExp) {
+            state.expandedFolders.add(normalizePathSep(entry.path));
+            if (!loaded) {
+              loaded = true;
+              try {
+                await fetchDirEntries(entry.path);
+                if (state.explorerRenderSeq !== seqSnapshot) return;
+                const sub = collectFilteredEntries(entry.path, query);
+                if (sub.length) {
+                  renderFilteredNodes(sub, children, query);
+                } else {
+                  renderEmptyMessage(children, 'No matching files in this folder');
+                }
+              } catch (err) {
+                renderEmptyMessage(children, `Folder unavailable: ${err}`);
+              }
+            }
+          } else {
+            state.expandedFolders.delete(normalizePathSep(entry.path));
           }
         },
       });
@@ -1302,7 +1350,11 @@ async function renderDirChildren(dirPath, container, { force = false, seq = stat
             state.expandedFolders.add(key);
             if (!loaded) {
               loaded = true;
-              await renderDirChildren(entry.path, children, { seq: state.explorerRenderSeq });
+              try {
+                await renderDirChildren(entry.path, children, { seq: state.explorerRenderSeq });
+              } catch (err) {
+                renderEmptyMessage(children, `Folder unavailable: ${err}`);
+              }
             }
           } else {
             state.expandedFolders.delete(key);
@@ -1321,11 +1373,22 @@ async function renderDirChildren(dirPath, container, { force = false, seq = stat
     }
   }
 
+  if (state.dirTruncated.has(normalizePathSep(dirPath))) {
+    const hint = document.createElement('div');
+    hint.className = 'tree-truncated-hint';
+    hint.textContent = 'Showing first 500 items — use Search for full results';
+    frag.appendChild(hint);
+  }
+
   container.replaceChildren(frag);
 
   for (const sub of pendingSubRenders) {
     if (seq !== state.explorerRenderSeq) return;
-    await renderDirChildren(sub.path, sub.el, { force, seq });
+    try {
+      await renderDirChildren(sub.path, sub.el, { force, seq });
+    } catch (err) {
+      renderEmptyMessage(sub.el, `Folder unavailable: ${err}`);
+    }
   }
 }
 
@@ -1378,7 +1441,7 @@ async function refreshFolderTree({ force = false } = {}) {
     }
   } catch (err) {
     if (seq !== state.explorerRenderSeq) return;
-    explorerTreeEl.innerHTML = `<div class="vec-empty">Error: ${err}</div>`;
+    renderEmptyMessage(explorerTreeEl, `Error: ${err}`);
   }
 }
 
@@ -1624,7 +1687,7 @@ function syncScopeSelect(rules) {
   }
 }
 
-function renderVecStatus(st) {
+function renderVecStatus(st, { preserveEditor = false } = {}) {
   if (!st) return;
   state.vecStatus = st;
   const docs = st.stats.documentCount;
@@ -1672,6 +1735,10 @@ function renderVecStatus(st) {
     vecSettingsEl.open = rules.length === 0;
   }
 
+  if (preserveEditor && state.vecExpandedRulePath) {
+    return;
+  }
+
   vecFoldersEl.innerHTML = '';
   for (const rule of rules) {
     const card = document.createElement('div');
@@ -1708,6 +1775,7 @@ function renderVecStatus(st) {
     gear.title = 'Folder rules';
     gear.addEventListener('click', () => {
       state.vecExpandedRulePath = isEditing ? '' : rule.path;
+      state.vecRuleDirty = false;
       renderVecStatus(state.vecStatus);
     });
 
@@ -1716,7 +1784,10 @@ function renderVecStatus(st) {
     del.textContent = '×';
     del.title = 'Remove folder';
     del.addEventListener('click', async () => {
-      if (state.vecExpandedRulePath === rule.path) state.vecExpandedRulePath = '';
+      if (state.vecExpandedRulePath === rule.path) {
+        state.vecExpandedRulePath = '';
+        state.vecRuleDirty = false;
+      }
       renderVecStatus(await invoke('vector_remove_folder', { folder: rule.path }));
     });
     btns.append(gear, del);
@@ -1736,6 +1807,7 @@ function renderVecStatus(st) {
         inp.className = 'vec-input';
         inp.value = (value || []).join(', ');
         inp.placeholder = placeholder;
+        inp.addEventListener('input', () => { state.vecRuleDirty = true; });
         editorBox.append(lbl, inp);
         return inp;
       };
@@ -1764,6 +1836,7 @@ function renderVecStatus(st) {
         try {
           const next = await invoke('vector_update_folder_rule', { rule: updated });
           state.vecExpandedRulePath = '';
+          state.vecRuleDirty = false;
           renderVecStatus(next);
           showToast('Folder rules reset');
         } catch (err) {
@@ -1786,6 +1859,7 @@ function renderVecStatus(st) {
         try {
           const next = await invoke('vector_update_folder_rule', { rule: updated });
           state.vecExpandedRulePath = '';
+          state.vecRuleDirty = false;
           renderVecStatus(next);
           showToast('Folder rules saved');
         } catch (err) {
@@ -1807,7 +1881,7 @@ async function refreshVecStatus({ syncResults = false } = {}) {
   try {
     const prevSig = state.vecLastSignature;
     const st = await invoke('vector_get_status');
-    renderVecStatus(st);
+    renderVecStatus(st, { preserveEditor: true });
     if (syncResults && prevSig && state.vecLastSignature !== prevSig) {
       if (state.sidebarOpen && state.sidebarTab === 'search' && vecQueryEl.value.trim()) {
         runVectorSearch();
@@ -1818,20 +1892,36 @@ async function refreshVecStatus({ syncResults = false } = {}) {
   } catch {}
 }
 
+function extractHighlightTerms(query) {
+  const raw = String(query || '');
+  const terms = [];
+  const rest = raw.replace(/"([^"]+)"/g, (_, phrase) => {
+    const clean = phrase.trim();
+    if (clean.length >= 2) terms.push(clean);
+    return ' ';
+  });
+  for (const part of rest.split(/\s+/)) {
+    const clean = part.replace(/^["']+|["']+$/g, '').trim();
+    if (clean.length >= 2) terms.push(clean);
+  }
+  return Array.from(new Set(terms)).sort((a, b) => b.length - a.length);
+}
+
 function appendHighlightedText(container, text, query) {
   const src = String(text || '');
-  const terms = String(query || '')
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2)
-    .sort((a, b) => b.length - a.length);
+  const terms = extractHighlightTerms(query);
 
   if (!terms.length || !src) {
     container.textContent = src;
     return;
   }
 
-  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  // Build Turkish-aware case-insensitive pattern (i/İ/I/ı fold cleanly at exact offsets)
+  const escaped = terms.map((t) =>
+    t
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/[iİIı]/g, '[iİIı]')
+  );
   const re = new RegExp(`(${escaped.join('|')})`, 'gi');
   let lastIdx = 0;
   let match;
@@ -1852,15 +1942,16 @@ function appendHighlightedText(container, text, query) {
 
 let vecDebounceTimer = null;
 async function runVectorSearch() {
+  const seq = ++state.vecSearchSeq;
   const q = vecQueryEl.value.trim();
   btnVecClear.classList.toggle('hidden', q.length === 0);
   if (!q) {
     vecResultsMetaEl.classList.add('hidden');
-    vecResultsEl.innerHTML = '<div class="vec-empty">Type to search across your indexed notes.</div>';
+    renderEmptyMessage(vecResultsEl, 'Type to search across your indexed notes.');
     return;
   }
   if (!isTauri()) return;
-  vecResultsEl.innerHTML = '<div class="vec-empty">Searching…</div>';
+  renderEmptyMessage(vecResultsEl, 'Searching…');
   try {
     const params = { query: q, topK: 15, mode: state.vecSearchMode };
     if (state.vecScope.startsWith('col:')) {
@@ -1869,9 +1960,10 @@ async function runVectorSearch() {
       params.folder = state.vecScope.slice(4);
     }
     const hits = await invoke('vector_search', params);
+    if (seq !== state.vecSearchSeq) return;
     if (!hits.length) {
       vecResultsMetaEl.classList.add('hidden');
-      vecResultsEl.innerHTML = '<div class="vec-empty">No matching notes found.</div>';
+      renderEmptyMessage(vecResultsEl, 'No matching notes found.');
       return;
     }
     vecResultsMetaEl.textContent = `${hits.length} result${hits.length === 1 ? '' : 's'}`;
@@ -1895,14 +1987,15 @@ async function runVectorSearch() {
       vecResultsEl.appendChild(card);
     }
   } catch (err) {
+    if (seq !== state.vecSearchSeq) return;
     vecResultsMetaEl.classList.add('hidden');
-    vecResultsEl.innerHTML = `<div class="vec-empty">Search error: ${err}</div>`;
+    renderEmptyMessage(vecResultsEl, `Search error: ${err}`);
   }
 }
 
 async function refreshRelated() {
   if (!isTauri()) return;
-  vecRelatedListEl.innerHTML = '<div class="vec-empty">Finding similar notes…</div>';
+  renderEmptyMessage(vecRelatedListEl, 'Finding similar notes…');
   try {
     const docs = await invoke('vector_related', {
       path: state.filePath || '',
@@ -1910,7 +2003,7 @@ async function refreshRelated() {
       topK: 10,
     });
     if (!docs.length) {
-      vecRelatedListEl.innerHTML = '<div class="vec-empty">No related notes yet. Index folders in Search tab.</div>';
+      renderEmptyMessage(vecRelatedListEl, 'No related notes yet. Index folders in Search tab.');
       return;
     }
     vecRelatedListEl.innerHTML = '';
@@ -1929,7 +2022,7 @@ async function refreshRelated() {
       vecRelatedListEl.appendChild(card);
     }
   } catch (err) {
-    vecRelatedListEl.innerHTML = `<div class="vec-empty">Error: ${err}</div>`;
+    renderEmptyMessage(vecRelatedListEl, `Error: ${err}`);
   }
 }
 
@@ -1996,10 +2089,12 @@ vecQueryEl.addEventListener('keydown', (e) => {
   }
 });
 btnVecClear.addEventListener('click', () => {
+  state.vecSearchSeq++;
+  clearTimeout(vecDebounceTimer);
   vecQueryEl.value = '';
   btnVecClear.classList.add('hidden');
   vecResultsMetaEl.classList.add('hidden');
-  vecResultsEl.innerHTML = '<div class="vec-empty">Type to search across your indexed notes.</div>';
+  renderEmptyMessage(vecResultsEl, 'Type to search across your indexed notes.');
   vecQueryEl.focus();
 });
 if (vecScopeEl) {
@@ -2131,6 +2226,8 @@ if (btnVecReindex) {
         showToast(`Indexed ${st.stats.documentCount} docs`);
       }
     } catch (err) {
+      vecProgressBarEl.classList.remove('scanning');
+      vecProgressEl.classList.add('hidden');
       showToast(`Index error: ${err}`);
     } finally {
       state.vecIndexing = false;
@@ -2296,7 +2393,7 @@ const lastActionAt = new Map();
 function runAction(action) {
   const now = Date.now();
   const prev = lastActionAt.get(action) || 0;
-  if (now - prev < 150) return;
+  if (now - prev < 35) return;
   lastActionAt.set(action, now);
 
   switch (action) {
@@ -2368,8 +2465,8 @@ window.addEventListener('keydown', (e) => {
     else if (key === 'o' || code === 'KeyO') action = 'open';
     else if (key === 'n' || code === 'KeyN') action = 'new';
     else if (key === 'f' || code === 'KeyF') action = 'find';
-    else if (key === '[' || code === 'BracketLeft') action = 'nav-back';
-    else if (key === ']' || code === 'BracketRight') action = 'nav-forward';
+    else if ((key === '[' || code === 'BracketLeft') && !e.target?.closest?.('.cm-editor')) action = 'nav-back';
+    else if ((key === ']' || code === 'BracketRight') && !e.target?.closest?.('.cm-editor')) action = 'nav-forward';
     else if (key === '=' || key === '+' || code === 'Equal') action = 'zoom-in';
     else if (key === '-' || code === 'Minus') action = 'zoom-out';
     else if (key === '0' || code === 'Digit0') action = 'zoom-reset';
@@ -2497,9 +2594,9 @@ async function bootstrap() {
   // Load file passed via CLI or Finder double-click
   const pending = await invoke('consume_pending_files').catch(() => []);
   if (Array.isArray(pending) && pending.length > 0) {
-    await openDocumentPath(pending[0]);
+    await openDocumentPath(pending[0], { force: true });
   } else {
-    newBlankDocument();
+    newBlankDocument({ force: true });
   }
 }
 
