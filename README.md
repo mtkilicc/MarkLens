@@ -23,7 +23,7 @@ Lightweight, cross-platform (**macOS, Windows, Linux**) Markdown **Edit + View**
   - **Flexible global + per-folder indexing rules (`.md`-only by default) & Collections:** Configure `Include Extensions`, `Exclude Extensions`, and `Exclude Globs` (e.g. `draft*, Archive/**`) globally with quick chips (`md`, `txt`, `markdown`, `mdx`, `*`), or override per folder via the inline rule editor (`⚙`). Group folders under named **Collections** (e.g. `docs`, `notes`) and filter search from the dropdown or MCP/CLI. The `*` wildcard indexes text files while skipping known binaries, NUL-byte files, and files over 2 MB.
   - **Native MCP Server (stdio JSON-RPC 2.0) & Client CLI:** Give any AI client (Claude Desktop, Cursor, Claude Code, Codex, Antigravity) direct access to index folders/files, search by collection/tag/extension, read heading outlines/sections, list tags, and open docs in the GUI — sharing the exact same SQLite **WAL** `vectors.db` with **live GUI sync** (`notify` watcher). Click **Copy MCP Config** inside **Vector DB → MCP & CLI**.
   - Auto-reindexes saved files belonging to indexed folders according to the most-specific matching folder rule.
-- **Pinned Lazy Files Explorer:** Browse deeply nested folders without losing your root when opening a nested `README.md` — lazy on-demand folder expansion, persistent expanded state, `↑` parent button, folder picker (`📁`), refresh (`↻`), and auto-expanded active file highlight.
+- **Pinned Lazy Files Explorer:** Browse deeply nested folders without losing your root when opening a nested `README.md` — double-click a folder (or hover `→`) to drill in with clickable breadcrumbs, bounded **Expand All** (`Cmd/Ctrl+Alt+]`) / **Collapse All** (`Cmd/Ctrl+Alt+[`), instant in-memory filename filter, **Locate active file** (`◎`), hover `⌕` search-in-folder, `↑` parent (`Backspace`), folder picker (`📁`), refresh (`↻`), and `d_type` symlink/bundle-safe listing capped at 500 entries per folder.
 - **Direct Keyboard Shortcuts & 1-Click Dark Mode:** Capture-phase `Cmd/Ctrl` shortcuts work directly from the keyboard (with menu-accelerator dedup), and the theme button toggles Dark ↔ Light in one click (`Alt/Option+Click` restores System theme).
 - **Clean Search & Find UI:** Debounced live search with `<mark>` snippet highlights, collapsible Vector DB footer bar, rule summary pills, and theme-matched CodeMirror Find/Replace bar.
 - **Full Offline Markdown Support:** CommonMark + GFM, YAML frontmatter cards (`YYYY-MM-DD` date formatting), GitHub Alerts, interactive task lists, footnotes, definition lists, `==mark==`, `~sub~`, `^sup^`, syntax-highlighted code blocks (with Copy), cached **Mermaid v11** diagrams (with `<foreignObject>` + `<style>` preserved & click-to-zoom lightbox), **KaTeX** math, relative `.md` links, `[[Wikilinks]]`, safe local images (`mdlocal://`), and **DOMPurify** XSS sanitization + strict CSP.
@@ -96,6 +96,7 @@ marklens mcp
 | `Cmd/Ctrl+O / N` | Open / New Document |
 | `Cmd/Ctrl+= / - / 0` | Zoom In / Out / Reset |
 | `Cmd/Ctrl+[` / `]` | Back / Forward |
+| `Cmd/Ctrl+Alt+]` / `[` | Expand All / Collapse All Folders (Files Explorer, bounded) |
 
 ## Test & Verification Matrix (`v0.2.0`)
 

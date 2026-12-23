@@ -64,12 +64,29 @@
         <!-- Pinned Lazy Files Explorer Tab -->
         <div id="sidebar-files" class="sidebar-panel sidebar-files-panel hidden">
           <div class="explorer-header">
-            <button id="btn-explorer-up" class="explorer-icon-btn" title="Parent folder" aria-label="Parent folder">↑</button>
-            <span id="explorer-root-label" class="explorer-root-label" title="">No folder</span>
-            <button id="btn-explorer-pick" class="explorer-icon-btn" title="Open folder as root" aria-label="Pick folder">📁</button>
-            <button id="btn-explorer-refresh" class="explorer-icon-btn" title="Refresh" aria-label="Refresh">↻</button>
+            <div class="explorer-nav-row">
+              <button id="btn-explorer-up" class="explorer-icon-btn" title="Parent folder (Backspace)" aria-label="Parent folder">↑</button>
+              <div id="explorer-breadcrumbs" class="explorer-breadcrumbs" aria-label="Current folder path">
+                <span class="explorer-crumb current">No folder</span>
+              </div>
+            </div>
+            <div class="explorer-toolbar-row">
+              <div class="explorer-filter-bar">
+                <span class="explorer-filter-icon" aria-hidden="true">⌕</span>
+                <input id="explorer-filter" type="text" placeholder="Filter files…" autocomplete="off" spellcheck="false" aria-label="Filter files in tree">
+                <button id="btn-explorer-filter-clear" class="explorer-filter-clear hidden" title="Clear filter (Esc)" aria-label="Clear filter">×</button>
+              </div>
+              <div class="explorer-actions">
+                <button id="btn-explorer-expand-all" class="explorer-icon-btn" title="Expand all folders (⌥⌘])" aria-label="Expand all folders">⊞</button>
+                <button id="btn-explorer-collapse-all" class="explorer-icon-btn" title="Collapse all folders (⌥⌘[)" aria-label="Collapse all folders">⊟</button>
+                <button id="btn-explorer-locate" class="explorer-icon-btn" title="Reveal current file in tree" aria-label="Locate active file">◎</button>
+                <button id="btn-explorer-pick" class="explorer-icon-btn" title="Open folder as root" aria-label="Pick folder">📁</button>
+                <button id="btn-explorer-refresh" class="explorer-icon-btn" title="Refresh folder" aria-label="Refresh">↻</button>
+              </div>
+            </div>
           </div>
-          <div id="explorer-tree" class="explorer-tree"></div>
+          <div id="explorer-notice" class="explorer-notice hidden"></div>
+          <div id="explorer-tree" class="explorer-tree" tabindex="0"></div>
         </div>
 
         <!-- Hybrid Vector DB Search Tab -->

@@ -1,7 +1,9 @@
 use crate::cli::build_mcp_client_config;
 use crate::navigator::{
-    list_directory_entries, resolve_link, resolve_wikilink, reveal_in_file_manager,
-    scan_folder_tree, DirEntryNode, FolderTreeNode, LinkResolution,
+    expand_folder_bounded as nav_expand_folder_bounded, list_directory_listing, resolve_link,
+    resolve_wikilink, reveal_in_file_manager, scan_folder_tree, BoundedExpandResult, DirListing,
+    FolderTreeNode, LinkResolution, DEFAULT_EXPAND_MAX_DEPTH, DEFAULT_EXPAND_MAX_FOLDERS,
+    DEFAULT_EXPAND_MAX_NODES,
 };
 use crate::pdf::{export_html_to_pdf_with_fonts, PdfExportResult};
 use crate::vectordb::embedder::{EmbedderConfig, FolderRule};
@@ -127,8 +129,24 @@ pub fn scan_folder(path: String) -> FolderTreeNode {
 }
 
 #[tauri::command]
-pub fn list_dir_entries(path: String) -> Vec<DirEntryNode> {
-    list_directory_entries(Path::new(&path))
+pub fn list_dir_entries(path: String) -> DirListing {
+    list_directory_listing(Path::new(&path))
+}
+
+#[tauri::command]
+pub async fn expand_folder_bounded(
+    path: String,
+    max_depth: Option<usize>,
+    max_folders: Option<usize>,
+    max_nodes: Option<usize>,
+) -> Result<BoundedExpandResult, String> {
+    let p = PathBuf::from(path);
+    let depth = max_depth.unwrap_or(DEFAULT_EXPAND_MAX_DEPTH).clamp(1, 6);
+    let folders = max_folders.unwrap_or(DEFAULT_EXPAND_MAX_FOLDERS).clamp(1, 250);
+    let nodes = max_nodes.unwrap_or(DEFAULT_EXPAND_MAX_NODES).clamp(1, 1000);
+    tokio::task::spawn_blocking(move || nav_expand_folder_bounded(&p, depth, folders, nodes))
+        .await
+        .map_err(|e| format!("Expand failed: {e}"))
 }
 
 #[tauri::command]

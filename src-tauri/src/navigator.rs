@@ -1,10 +1,17 @@
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
 
 pub const MARKDOWN_EXTS: &[&str] = &["md", "markdown", "mdx", "mkd", "mdown"];
+const MAX_SINGLE_DIR_ENTRIES: usize = 500;
+const MAX_RAW_READDIR_SCAN: usize = 20_000;
+pub const DEFAULT_EXPAND_MAX_DEPTH: usize = 4;
+pub const DEFAULT_EXPAND_MAX_FOLDERS: usize = 120;
+pub const DEFAULT_EXPAND_MAX_NODES: usize = 450;
+const EXPAND_TIME_BUDGET_MS: u64 = 400;
 const SKIPPED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -57,50 +64,186 @@ pub struct DirEntryNode {
     pub extension: String,
 }
 
-pub fn list_directory_entries(dir: &Path) -> Vec<DirEntryNode> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirListing {
+    pub entries: Vec<DirEntryNode>,
+    pub total_count: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundedExpandResult {
+    pub root: String,
+    pub dirs: HashMap<String, Vec<DirEntryNode>>,
+    pub expanded_paths: Vec<String>,
+    pub folders_visited: usize,
+    pub total_nodes: usize,
+    pub truncated: bool,
+}
+
+pub fn list_directory_listing(dir: &Path) -> DirListing {
+    let base = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(rd) = std::fs::read_dir(&base) else {
+        return DirListing {
+            entries: Vec::new(),
+            total_count: 0,
+            truncated: false,
+        };
     };
     let mut folders = Vec::new();
     let mut files = Vec::new();
+    let mut raw_scanned = 0usize;
+    let mut truncated = false;
 
     for entry in rd.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        raw_scanned += 1;
+        if raw_scanned > MAX_RAW_READDIR_SCAN {
+            truncated = true;
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
             continue;
         };
         if name.starts_with('.') {
             continue;
         }
-        if p.is_dir() {
-            if SKIPPED_DIRS.contains(&name) {
+        if ft.is_dir() {
+            if should_skip_dir(name) {
                 continue;
             }
+            let child_path = base.join(name);
             folders.push(DirEntryNode {
                 name: name.to_string(),
-                path: canonical_or_plain(&p),
+                path: child_path.to_string_lossy().to_string(),
                 is_directory: true,
                 extension: String::new(),
             });
-        } else if is_readable_note_path(&p) {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            files.push(DirEntryNode {
-                name: name.to_string(),
-                path: canonical_or_plain(&p),
-                is_directory: false,
-                extension: ext,
-            });
+        } else if ft.is_file() {
+            let child_path = base.join(name);
+            if is_readable_note_path(&child_path) {
+                let ext = child_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                files.push(DirEntryNode {
+                    name: name.to_string(),
+                    path: child_path.to_string_lossy().to_string(),
+                    is_directory: false,
+                    extension: ext,
+                });
+            }
         }
     }
 
     folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     folders.extend(files);
-    folders
+
+    let total_count = folders.len();
+    if folders.len() > MAX_SINGLE_DIR_ENTRIES {
+        folders.truncate(MAX_SINGLE_DIR_ENTRIES);
+        truncated = true;
+    }
+
+    DirListing {
+        entries: folders,
+        total_count,
+        truncated,
+    }
+}
+
+pub fn list_directory_entries(dir: &Path) -> Vec<DirEntryNode> {
+    list_directory_listing(dir).entries
+}
+
+pub fn expand_folder_bounded(
+    root: &Path,
+    max_depth: usize,
+    max_folders: usize,
+    max_nodes: usize,
+) -> BoundedExpandResult {
+    let base = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_key = base.to_string_lossy().to_string();
+    let started = Instant::now();
+
+    let mut dirs: HashMap<String, Vec<DirEntryNode>> = HashMap::new();
+    let mut expanded_paths: Vec<String> = Vec::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    queue.push_back((base.clone(), 0));
+    seen.insert(base);
+
+    let mut folders_visited = 0usize;
+    let mut total_nodes = 0usize;
+    let mut truncated = false;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if folders_visited >= max_folders
+            || total_nodes >= max_nodes
+            || started.elapsed().as_millis() as u64 >= EXPAND_TIME_BUDGET_MS
+        {
+            truncated = true;
+            break;
+        }
+
+        let listing = list_directory_listing(&dir);
+        if listing.truncated {
+            truncated = true;
+        }
+
+        let dir_key = dir.to_string_lossy().to_string();
+        let remaining = max_nodes.saturating_sub(total_nodes);
+        let mut entries = listing.entries;
+        if entries.len() > remaining {
+            entries.truncate(remaining);
+            truncated = true;
+        }
+
+        folders_visited += 1;
+        total_nodes += entries.len();
+        if depth > 0 {
+            expanded_paths.push(dir_key.clone());
+        }
+
+        for e in &entries {
+            if e.is_directory {
+                if depth + 1 < max_depth {
+                    let cp = PathBuf::from(&e.path);
+                    if seen.insert(cp.clone()) {
+                        queue.push_back((cp, depth + 1));
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+
+        dirs.insert(dir_key, entries);
+    }
+
+    if !queue.is_empty() {
+        truncated = true;
+    }
+
+    BoundedExpandResult {
+        root: root_key,
+        dirs,
+        expanded_paths,
+        folders_visited,
+        total_nodes,
+        truncated,
+    }
 }
 
 pub fn should_skip_dir(name: &str) -> bool {
@@ -499,6 +642,59 @@ mod tests {
             LinkResolution::OpenMarkdown { path } => assert!(path.ends_with("Architecture.md")),
             other => panic!("expected Architecture.md, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn list_directory_skips_bundles_hidden_and_symlinks() {
+        let tmp = std::env::temp_dir().join("marklens-nav-filter-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("guides")).unwrap();
+        std::fs::create_dir_all(tmp.join("App.app/Contents")).unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules/pkg")).unwrap();
+        std::fs::write(tmp.join(".hidden.md"), "# hidden").unwrap();
+        std::fs::write(tmp.join("readme.md"), "# readme").unwrap();
+        std::fs::write(tmp.join("notes.txt"), "plain").unwrap();
+        std::fs::write(tmp.join("image.png"), [0u8, 1, 2]).unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(tmp.join("guides"), tmp.join("link_guides"));
+        }
+
+        let listing = list_directory_listing(&tmp);
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["guides", "notes.txt", "readme.md"]);
+        assert_eq!(listing.total_count, 3);
+        assert!(!listing.truncated);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn expand_folder_bounded_respects_caps_and_keeps_boundary_collapsed() {
+        let tmp = std::env::temp_dir().join("marklens-nav-expand-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        for i in 0..6 {
+            let sub = tmp.join(format!("dir_{i}"));
+            let deep = sub.join("nested");
+            std::fs::create_dir_all(&deep).unwrap();
+            for j in 0..3 {
+                std::fs::write(sub.join(format!("f_{j}.md")), "# note").unwrap();
+            }
+            std::fs::write(deep.join("leaf.md"), "# leaf").unwrap();
+        }
+
+        let res = expand_folder_bounded(&tmp, 2, 3, 10);
+        assert!(res.truncated);
+        assert!(res.folders_visited <= 3);
+        assert!(res.total_nodes <= 10);
+        for p in &res.expanded_paths {
+            assert!(res.dirs.contains_key(p), "expanded path missing from dirs: {p}");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

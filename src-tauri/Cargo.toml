@@ -1,6 +1,6 @@
 [package]
 name = "marklens"
-version = "0.2.1"
+version = "0.2.2"
 description = "Cross-platform Markdown editor & viewer with real A4 PDF export and local SQLite hybrid Vector DB"
 edition = "2021"
 default-run = "marklens"

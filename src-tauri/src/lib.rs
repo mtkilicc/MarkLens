@@ -191,12 +191,34 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     let back_i = MenuItem::with_id(app, "nav-back", "Back", true, Some("CmdOrCtrl+["))?;
     let fwd_i = MenuItem::with_id(app, "nav-forward", "Forward", true, Some("CmdOrCtrl+]"))?;
+    let expand_all_i = MenuItem::with_id(
+        app,
+        "explorer-expand-all",
+        "Expand All Folders",
+        true,
+        Some("CmdOrCtrl+Alt+]"),
+    )?;
+    let collapse_all_i = MenuItem::with_id(
+        app,
+        "explorer-collapse-all",
+        "Collapse All Folders",
+        true,
+        Some("CmdOrCtrl+Alt+["),
+    )?;
     let reveal_i = MenuItem::with_id(app, "reveal-finder", "Reveal in File Manager", true, None::<&str>)?;
     let nav_menu = Submenu::with_items(
         app,
         "Navigate",
         true,
-        &[&back_i, &fwd_i, &PredefinedMenuItem::separator(app)?, &reveal_i],
+        &[
+            &back_i,
+            &fwd_i,
+            &PredefinedMenuItem::separator(app)?,
+            &expand_all_i,
+            &collapse_all_i,
+            &PredefinedMenuItem::separator(app)?,
+            &reveal_i,
+        ],
     )?;
 
     let window_menu = Submenu::with_items(
@@ -293,6 +315,7 @@ pub fn run() {
             commands::consume_pending_files,
             commands::scan_folder,
             commands::list_dir_entries,
+            commands::expand_folder_bounded,
             commands::get_parent_dir,
             commands::resolve_md_link,
             commands::resolve_md_wikilink,

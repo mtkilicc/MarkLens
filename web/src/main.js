@@ -48,8 +48,12 @@ const state = {
   vecIndexing: false,
   vecLastSignature: '',
   explorerRoot: '',
+  explorerFilter: '',
+  explorerNotice: '',
+  explorerRenderSeq: 0,
   expandedFolders: new Set(),
   dirCache: new Map(),
+  dirTruncated: new Set(),
 };
 
 // ---------- DOM refs ----------
@@ -82,9 +86,15 @@ const btnA4 = document.getElementById('btn-a4');
 const btnTheme = document.getElementById('btn-theme');
 
 // Explorer DOM refs
-const explorerRootLabelEl = document.getElementById('explorer-root-label');
+const explorerBreadcrumbsEl = document.getElementById('explorer-breadcrumbs');
+const explorerFilterEl = document.getElementById('explorer-filter');
+const btnExplorerFilterClear = document.getElementById('btn-explorer-filter-clear');
+const explorerNoticeEl = document.getElementById('explorer-notice');
 const explorerTreeEl = document.getElementById('explorer-tree');
 const btnExplorerUp = document.getElementById('btn-explorer-up');
+const btnExplorerExpandAll = document.getElementById('btn-explorer-expand-all');
+const btnExplorerCollapseAll = document.getElementById('btn-explorer-collapse-all');
+const btnExplorerLocate = document.getElementById('btn-explorer-locate');
 const btnExplorerPick = document.getElementById('btn-explorer-pick');
 const btnExplorerRefresh = document.getElementById('btn-explorer-refresh');
 
@@ -841,107 +851,363 @@ function renderTOC(headings) {
   }
 }
 
+function isRootPath(p) {
+  const norm = normalizePathSep(p);
+  return !norm || norm === '/' || /^[A-Za-z]:\/?$/.test(norm);
+}
+
+function setExplorerNotice(msg) {
+  state.explorerNotice = msg || '';
+  if (!explorerNoticeEl) return;
+  if (state.explorerNotice) {
+    explorerNoticeEl.textContent = state.explorerNotice;
+    explorerNoticeEl.classList.remove('hidden');
+  } else {
+    explorerNoticeEl.textContent = '';
+    explorerNoticeEl.classList.add('hidden');
+  }
+}
+
+function buildBreadcrumbSegments(rootPath) {
+  const norm = normalizePathSep(rootPath);
+  if (!norm) return [];
+  const winDrive = norm.match(/^([A-Za-z]:)(?:\/(.*))?$/);
+  if (winDrive) {
+    const drive = winDrive[1];
+    const parts = (winDrive[2] || '').split('/').filter(Boolean);
+    const segs = [{ label: drive, path: `${drive}/` }];
+    let cur = drive;
+    for (const part of parts) {
+      cur = `${cur}/${part}`;
+      segs.push({ label: part, path: cur });
+    }
+    return segs;
+  }
+  const parts = norm.split('/').filter(Boolean);
+  const segs = [];
+  if (norm.startsWith('/')) {
+    segs.push({ label: '/', path: '/' });
+  }
+  let cur = '';
+  for (const part of parts) {
+    cur = `${cur}/${part}`;
+    segs.push({ label: part, path: norm.startsWith('/') ? cur : cur.slice(1) });
+  }
+  return segs;
+}
+
+function renderExplorerBreadcrumbs(rootPath) {
+  if (!explorerBreadcrumbsEl) return;
+  explorerBreadcrumbsEl.textContent = '';
+  if (!rootPath) {
+    const span = document.createElement('span');
+    span.className = 'explorer-crumb current';
+    span.textContent = 'No folder';
+    explorerBreadcrumbsEl.appendChild(span);
+    return;
+  }
+
+  const all = buildBreadcrumbSegments(rootPath);
+  let shown = all;
+  let ellipsisTarget = null;
+  if (all.length > 3) {
+    ellipsisTarget = all[all.length - 4].path;
+    shown = all.slice(-3);
+  }
+
+  const frag = document.createDocumentFragment();
+  if (ellipsisTarget) {
+    const ell = document.createElement('button');
+    ell.type = 'button';
+    ell.className = 'explorer-crumb explorer-crumb-ellipsis';
+    ell.textContent = '…';
+    ell.title = ellipsisTarget;
+    ell.addEventListener('click', () => drillIntoFolder(ellipsisTarget));
+    frag.appendChild(ell);
+
+    const sep = document.createElement('span');
+    sep.className = 'explorer-crumb-sep';
+    sep.textContent = '›';
+    frag.appendChild(sep);
+  }
+
+  shown.forEach((seg, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'explorer-crumb-sep';
+      sep.textContent = '›';
+      frag.appendChild(sep);
+    }
+    const isLast = idx === shown.length - 1;
+    if (isLast) {
+      const cur = document.createElement('span');
+      cur.className = 'explorer-crumb current';
+      cur.textContent = seg.label;
+      cur.title = seg.path;
+      frag.appendChild(cur);
+    } else {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'explorer-crumb';
+      btn.textContent = seg.label;
+      btn.title = `Open ${seg.path}`;
+      btn.addEventListener('click', () => drillIntoFolder(seg.path));
+      frag.appendChild(btn);
+    }
+  });
+
+  explorerBreadcrumbsEl.appendChild(frag);
+}
+
+function clearExplorerFilter() {
+  state.explorerFilter = '';
+  if (explorerFilterEl) explorerFilterEl.value = '';
+  btnExplorerFilterClear?.classList.add('hidden');
+}
+
+async function drillIntoFolder(targetPath) {
+  if (!targetPath) return;
+  state.explorerRoot = targetPath;
+  clearExplorerFilter();
+  setExplorerNotice('');
+  await refreshFolderTree();
+}
+
 async function fetchDirEntries(dirPath, { force = false } = {}) {
   const key = normalizePathSep(dirPath);
   if (!force && state.dirCache.has(key)) return state.dirCache.get(key);
-  const entries = await invoke('list_dir_entries', { path: dirPath });
-  const list = Array.isArray(entries) ? entries : [];
+  const res = await invoke('list_dir_entries', { path: dirPath });
+  const list = Array.isArray(res) ? res : (Array.isArray(res?.entries) ? res.entries : []);
+  if (!Array.isArray(res) && res?.truncated) {
+    state.dirTruncated.add(key);
+  } else {
+    state.dirTruncated.delete(key);
+  }
   state.dirCache.set(key, list);
   return list;
 }
 
-async function renderDirChildren(dirPath, container, { force = false } = {}) {
+function collectFilteredEntries(dirPath, query) {
+  const key = normalizePathSep(dirPath);
+  const entries = state.dirCache.get(key) || [];
+  const results = [];
+  for (const entry of entries) {
+    const nameMatch = entry.name.toLowerCase().includes(query);
+    if (entry.isDirectory) {
+      const subMatches = collectFilteredEntries(entry.path, query);
+      if (nameMatch || subMatches.length > 0) {
+        results.push({ entry, subMatches, hasChildMatch: subMatches.length > 0 });
+      }
+    } else if (nameMatch) {
+      results.push({ entry, subMatches: null, hasChildMatch: false });
+    }
+  }
+  return results;
+}
+
+function buildFileRow(entry) {
+  const item = document.createElement('div');
+  const isCurrent = Boolean(state.filePath) && normalizePathSep(state.filePath) === normalizePathSep(entry.path);
+  item.className = `tree-file${isCurrent ? ' current' : ''}`;
+  item.title = entry.path;
+
+  const dot = document.createElement('span');
+  dot.className = 'tree-file-dot';
+  dot.setAttribute('aria-hidden', 'true');
+
+  const nameSpan = document.createElement('span');
+  nameSpan.className = 'tree-file-name';
+  nameSpan.textContent = entry.name;
+  item.append(dot, nameSpan);
+
+  if (entry.extension && entry.extension !== 'md') {
+    const extBadge = document.createElement('span');
+    extBadge.className = 'tree-file-ext';
+    extBadge.textContent = entry.extension;
+    item.appendChild(extBadge);
+  }
+
+  item.addEventListener('click', () => openDocumentPath(entry.path));
+  return item;
+}
+
+function buildFolderRow(entry, { isExpanded, chev, onToggle }) {
+  const lbl = document.createElement('div');
+  lbl.className = 'tree-folder-label';
+  lbl.title = `${entry.path} (double-click to open as root)`;
+
+  chev.className = 'tree-chev';
+  chev.textContent = isExpanded ? '▾' : '▸';
+
+  const icon = document.createElement('span');
+  icon.className = 'tree-folder-icon';
+  icon.textContent = '📁';
+  icon.setAttribute('aria-hidden', 'true');
+
+  const nameSpan = document.createElement('span');
+  nameSpan.className = 'tree-folder-name';
+  nameSpan.textContent = entry.name;
+
+  const actions = document.createElement('span');
+  actions.className = 'tree-folder-actions';
+
+  const enterBtn = document.createElement('button');
+  enterBtn.type = 'button';
+  enterBtn.className = 'tree-folder-enter';
+  enterBtn.textContent = '→';
+  enterBtn.title = `Open ${entry.name} as root (double-click)`;
+  enterBtn.setAttribute('aria-label', `Open ${entry.name} as root`);
+  enterBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    drillIntoFolder(entry.path);
+  });
+
+  const searchBtn = document.createElement('button');
+  searchBtn.type = 'button';
+  searchBtn.className = 'tree-folder-search';
+  searchBtn.textContent = '⌕';
+  searchBtn.title = `Search only in ${entry.name}`;
+  searchBtn.setAttribute('aria-label', `Search only in ${entry.name}`);
+  searchBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    searchInFolder(entry.path);
+  });
+
+  actions.append(enterBtn, searchBtn);
+  lbl.append(chev, icon, nameSpan, actions);
+  lbl.addEventListener('click', onToggle);
+  lbl.addEventListener('dblclick', (e) => {
+    e.stopPropagation();
+    drillIntoFolder(entry.path);
+  });
+  return lbl;
+}
+
+function renderFilteredNodes(items, container, query) {
+  const frag = document.createDocumentFragment();
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'vec-empty';
+    empty.style.padding = '8px';
+    empty.textContent = 'No matching files in loaded folders';
+    frag.appendChild(empty);
+    container.replaceChildren(frag);
+    return;
+  }
+
+  for (const { entry, subMatches, hasChildMatch } of items) {
+    if (entry.isDirectory) {
+      const wrap = document.createElement('div');
+      const chev = document.createElement('span');
+      const children = document.createElement('div');
+      const expanded = hasChildMatch;
+      children.className = `tree-children${expanded ? '' : ' collapsed'}`;
+      let loaded = expanded;
+      if (expanded && subMatches) {
+        renderFilteredNodes(subMatches, children, query);
+      }
+      const lbl = buildFolderRow(entry, {
+        isExpanded: expanded,
+        chev,
+        onToggle: async () => {
+          const nowCollapsed = children.classList.toggle('collapsed');
+          const nextExp = !nowCollapsed;
+          chev.textContent = nextExp ? '▾' : '▸';
+          if (nextExp && !loaded) {
+            loaded = true;
+            await renderDirChildren(entry.path, children, { seq: state.explorerRenderSeq });
+          }
+        },
+      });
+      wrap.append(lbl, children);
+      frag.appendChild(wrap);
+    } else {
+      frag.appendChild(buildFileRow(entry));
+    }
+  }
+  container.replaceChildren(frag);
+}
+
+async function renderDirChildren(dirPath, container, { force = false, seq = state.explorerRenderSeq, filter = '' } = {}) {
+  if (filter) {
+    await fetchDirEntries(dirPath, { force });
+    if (seq !== state.explorerRenderSeq) return;
+    const filtered = collectFilteredEntries(dirPath, filter);
+    renderFilteredNodes(filtered, container, filter);
+    return;
+  }
+
   const entries = await fetchDirEntries(dirPath, { force });
-  container.innerHTML = '';
+  if (seq !== state.explorerRenderSeq) return;
+
+  const frag = document.createDocumentFragment();
   if (!entries.length) {
     const empty = document.createElement('div');
     empty.className = 'vec-empty';
     empty.style.padding = '6px 8px';
     empty.textContent = 'Empty folder';
-    container.appendChild(empty);
+    frag.appendChild(empty);
+    container.replaceChildren(frag);
     return;
   }
 
+  const pendingSubRenders = [];
   for (const entry of entries) {
     if (entry.isDirectory) {
       const key = normalizePathSep(entry.path);
       const isExpanded = state.expandedFolders.has(key);
       const wrap = document.createElement('div');
-      const lbl = document.createElement('div');
-      lbl.className = 'tree-folder-label';
-      lbl.title = entry.path;
-
       const chev = document.createElement('span');
-      chev.className = 'tree-chev';
-      chev.textContent = isExpanded ? '▾' : '▸';
-      const nameSpan = document.createElement('span');
-      nameSpan.className = 'tree-folder-name';
-      nameSpan.textContent = entry.name;
-      const searchBtn = document.createElement('button');
-      searchBtn.type = 'button';
-      searchBtn.className = 'tree-folder-search';
-      searchBtn.textContent = '⌕';
-      searchBtn.title = `Search only in ${entry.name}`;
-      searchBtn.setAttribute('aria-label', `Search only in ${entry.name}`);
-      searchBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        searchInFolder(entry.path);
-      });
-      lbl.append(chev, nameSpan, searchBtn);
-
       const children = document.createElement('div');
       children.className = `tree-children${isExpanded ? '' : ' collapsed'}`;
-      let loaded = false;
+      let loaded = isExpanded;
 
-      if (isExpanded) {
-        loaded = true;
-        await renderDirChildren(entry.path, children, { force });
-      }
-
-      lbl.addEventListener('click', async () => {
-        const nowCollapsed = children.classList.toggle('collapsed');
-        const expanded = !nowCollapsed;
-        chev.textContent = expanded ? '▾' : '▸';
-        if (expanded) {
-          state.expandedFolders.add(key);
-          if (!loaded) {
-            loaded = true;
-            await renderDirChildren(entry.path, children);
+      const lbl = buildFolderRow(entry, {
+        isExpanded,
+        chev,
+        onToggle: async () => {
+          const nowCollapsed = children.classList.toggle('collapsed');
+          const expanded = !nowCollapsed;
+          chev.textContent = expanded ? '▾' : '▸';
+          if (expanded) {
+            state.expandedFolders.add(key);
+            if (!loaded) {
+              loaded = true;
+              await renderDirChildren(entry.path, children, { seq: state.explorerRenderSeq });
+            }
+          } else {
+            state.expandedFolders.delete(key);
           }
-        } else {
-          state.expandedFolders.delete(key);
-        }
+        },
       });
 
-      wrap.append(lbl, children);
-      container.appendChild(wrap);
-    } else {
-      const item = document.createElement('div');
-      const isCurrent = normalizePathSep(state.filePath) === normalizePathSep(entry.path);
-      item.className = `tree-file${isCurrent ? ' current' : ''}`;
-      item.title = entry.path;
-
-      const nameSpan = document.createElement('span');
-      nameSpan.className = 'tree-file-name';
-      nameSpan.textContent = entry.name;
-      item.appendChild(nameSpan);
-
-      if (entry.extension && entry.extension !== 'md') {
-        const extBadge = document.createElement('span');
-        extBadge.className = 'tree-file-ext';
-        extBadge.textContent = entry.extension;
-        item.appendChild(extBadge);
+      if (isExpanded) {
+        pendingSubRenders.push({ path: entry.path, el: children });
       }
 
-      item.addEventListener('click', () => openDocumentPath(entry.path));
-      container.appendChild(item);
+      wrap.append(lbl, children);
+      frag.appendChild(wrap);
+    } else {
+      frag.appendChild(buildFileRow(entry));
     }
+  }
+
+  container.replaceChildren(frag);
+
+  for (const sub of pendingSubRenders) {
+    if (seq !== state.explorerRenderSeq) return;
+    await renderDirChildren(sub.path, sub.el, { force, seq });
   }
 }
 
 async function refreshFolderTree({ force = false } = {}) {
+  const seq = ++state.explorerRenderSeq;
   if (!isTauri()) {
-    explorerRootLabelEl.textContent = 'No folder';
+    renderExplorerBreadcrumbs('');
+    if (btnExplorerUp) btnExplorerUp.disabled = true;
+    if (btnExplorerLocate) btnExplorerLocate.disabled = true;
+    if (btnExplorerExpandAll) btnExplorerExpandAll.disabled = true;
+    if (btnExplorerCollapseAll) btnExplorerCollapseAll.disabled = true;
     explorerTreeEl.innerHTML = '<div class="vec-empty">Desktop app required to browse files.</div>';
     return;
   }
@@ -949,47 +1215,165 @@ async function refreshFolderTree({ force = false } = {}) {
     state.explorerRoot = state.baseDir;
   }
   if (!state.explorerRoot) {
-    explorerRootLabelEl.textContent = 'No folder';
-    explorerRootLabelEl.title = '';
-    btnExplorerUp.disabled = true;
+    renderExplorerBreadcrumbs('');
+    setExplorerNotice('');
+    if (btnExplorerUp) btnExplorerUp.disabled = true;
+    if (btnExplorerLocate) btnExplorerLocate.disabled = !state.filePath;
+    if (btnExplorerExpandAll) btnExplorerExpandAll.disabled = true;
+    if (btnExplorerCollapseAll) btnExplorerCollapseAll.disabled = true;
     explorerTreeEl.innerHTML = '<div class="vec-empty">Open a file or pick a folder above.</div>';
     return;
   }
 
-  explorerRootLabelEl.textContent = baseName(state.explorerRoot);
-  explorerRootLabelEl.title = state.explorerRoot;
-  btnExplorerUp.disabled = false;
+  renderExplorerBreadcrumbs(state.explorerRoot);
+  if (btnExplorerUp) btnExplorerUp.disabled = isRootPath(state.explorerRoot);
+  if (btnExplorerLocate) btnExplorerLocate.disabled = !state.filePath;
+  if (btnExplorerExpandAll) btnExplorerExpandAll.disabled = false;
+  if (btnExplorerCollapseAll) btnExplorerCollapseAll.disabled = false;
 
-  if (force) state.dirCache.clear();
+  if (force) {
+    state.dirCache.clear();
+    state.dirTruncated.clear();
+    setExplorerNotice('');
+  }
+  const filter = (state.explorerFilter || '').trim().toLowerCase();
   try {
-    await renderDirChildren(state.explorerRoot, explorerTreeEl, { force });
-    const current = explorerTreeEl.querySelector('.tree-file.current');
-    if (current) current.scrollIntoView({ block: 'nearest' });
+    await renderDirChildren(state.explorerRoot, explorerTreeEl, { force, seq, filter });
+    if (seq !== state.explorerRenderSeq) return;
+    if (!state.explorerNotice && state.dirTruncated.has(normalizePathSep(state.explorerRoot))) {
+      setExplorerNotice('Showing first 500 items — double-click a subfolder or use Search');
+    }
+    if (!filter) {
+      const current = explorerTreeEl.querySelector('.tree-file.current');
+      if (current) current.scrollIntoView({ block: 'nearest' });
+    }
   } catch (err) {
+    if (seq !== state.explorerRenderSeq) return;
     explorerTreeEl.innerHTML = `<div class="vec-empty">Error: ${err}</div>`;
   }
 }
 
+async function expandAllFolders() {
+  if (!state.sidebarOpen) toggleSidebar(true);
+  if (state.sidebarTab !== 'files') setSidebarTab('files');
+  if (!isTauri() || !state.explorerRoot) {
+    showToast('Open a folder first');
+    return;
+  }
+  if (btnExplorerExpandAll) btnExplorerExpandAll.disabled = true;
+  try {
+    const res = await invoke('expand_folder_bounded', { path: state.explorerRoot });
+    if (res?.dirs && typeof res.dirs === 'object') {
+      for (const [k, entries] of Object.entries(res.dirs)) {
+        state.dirCache.set(normalizePathSep(k), Array.isArray(entries) ? entries : []);
+      }
+    }
+    const rootNorm = normalizePathSep(state.explorerRoot);
+    for (const key of Array.from(state.expandedFolders)) {
+      if (isPathInside(key, rootNorm) && key !== rootNorm) {
+        state.expandedFolders.delete(key);
+      }
+    }
+    for (const p of res?.expandedPaths || []) {
+      state.expandedFolders.add(normalizePathSep(p));
+    }
+    if (res?.truncated) {
+      setExplorerNotice(
+        `Expanded ${res.foldersVisited} folders (${res.totalNodes} items) — double-click a subfolder to drill deeper`
+      );
+      showToast(`Expanded ${res.foldersVisited} folders (limit reached)`);
+    } else {
+      setExplorerNotice('');
+      showToast(`Expanded ${res?.foldersVisited || 0} folders`);
+    }
+    await refreshFolderTree();
+  } catch (err) {
+    showToast(`Expand failed: ${err}`);
+  } finally {
+    if (btnExplorerExpandAll) btnExplorerExpandAll.disabled = !state.explorerRoot;
+  }
+}
+
+async function collapseAllFolders() {
+  state.expandedFolders.clear();
+  setExplorerNotice('');
+  await refreshFolderTree();
+  showToast('Collapsed all folders');
+}
+
+async function locateActiveFile() {
+  if (!state.filePath || !state.baseDir) {
+    showToast('No saved file open');
+    return;
+  }
+  if (!state.sidebarOpen) toggleSidebar(true);
+  if (state.sidebarTab !== 'files') setSidebarTab('files');
+  if (!state.explorerRoot || !isPathInside(state.filePath, state.explorerRoot)) {
+    state.explorerRoot = state.baseDir;
+  }
+  clearExplorerFilter();
+  setExplorerNotice('');
+  expandAncestorsForFile(state.filePath, state.explorerRoot);
+  await refreshFolderTree();
+  const current = explorerTreeEl.querySelector('.tree-file.current');
+  if (current) current.scrollIntoView({ block: 'center' });
+}
+
 btnExplorerUp.addEventListener('click', async () => {
-  if (!isTauri() || !state.explorerRoot) return;
+  if (!isTauri() || !state.explorerRoot || isRootPath(state.explorerRoot)) return;
   try {
     const parent = await invoke('get_parent_dir', { path: state.explorerRoot });
     if (parent) {
       state.expandedFolders.add(normalizePathSep(state.explorerRoot));
+      clearExplorerFilter();
+      setExplorerNotice('');
       state.explorerRoot = parent;
       await refreshFolderTree();
     }
   } catch {}
 });
+btnExplorerExpandAll?.addEventListener('click', expandAllFolders);
+btnExplorerCollapseAll?.addEventListener('click', collapseAllFolders);
+btnExplorerLocate?.addEventListener('click', locateActiveFile);
 btnExplorerPick.addEventListener('click', async () => {
   const dir = await openFolderDialog();
   if (dir) {
     state.explorerRoot = dir;
     state.dirCache.clear();
+    state.dirTruncated.clear();
+    clearExplorerFilter();
+    setExplorerNotice('');
     await refreshFolderTree({ force: true });
   }
 });
 btnExplorerRefresh.addEventListener('click', () => refreshFolderTree({ force: true }));
+
+let explorerFilterTimer = null;
+explorerFilterEl?.addEventListener('input', () => {
+  state.explorerFilter = explorerFilterEl.value;
+  btnExplorerFilterClear?.classList.toggle('hidden', state.explorerFilter.trim().length === 0);
+  clearTimeout(explorerFilterTimer);
+  explorerFilterTimer = setTimeout(() => refreshFolderTree({ force: false }), 80);
+});
+explorerFilterEl?.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && explorerFilterEl.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    clearExplorerFilter();
+    refreshFolderTree({ force: false });
+  }
+});
+btnExplorerFilterClear?.addEventListener('click', () => {
+  clearExplorerFilter();
+  explorerFilterEl?.focus();
+  refreshFolderTree({ force: false });
+});
+explorerTreeEl?.addEventListener('keydown', (e) => {
+  if (e.key === 'Backspace' && document.activeElement === explorerTreeEl) {
+    e.preventDefault();
+    btnExplorerUp.click();
+  }
+});
 
 // ---------- Vector DB UI & Dynamic Rules ----------
 function parseCsvList(raw, { isExt = false } = {}) {
@@ -1802,6 +2186,8 @@ function runAction(action) {
     case 'zoom-reset': adjustZoom(0); break;
     case 'nav-back': goBack(); break;
     case 'nav-forward': goForward(); break;
+    case 'explorer-expand-all': expandAllFolders(); break;
+    case 'explorer-collapse-all': collapseAllFolders(); break;
     case 'reveal-finder': if (state.filePath) invoke('reveal_path', { path: state.filePath }); break;
   }
 }
@@ -1818,8 +2204,10 @@ window.addEventListener('keydown', (e) => {
   if (e.shiftKey && !e.altKey && key === 'z') return;
 
   let action = null;
-  if (e.altKey && !e.shiftKey && (code === 'KeyE' || key === 'e')) {
-    action = 'export-pdf-quick';
+  if (e.altKey && !e.shiftKey) {
+    if (code === 'KeyE' || key === 'e') action = 'export-pdf-quick';
+    else if (code === 'BracketRight' || key === ']') action = 'explorer-expand-all';
+    else if (code === 'BracketLeft' || key === '[') action = 'explorer-collapse-all';
   } else if (e.shiftKey && !e.altKey) {
     if (code === 'KeyK' || key === 'k') action = 'vector-search';
     else if (code === 'KeyP' || key === 'p') action = 'toggle-a4';
