@@ -20,6 +20,10 @@ const state = {
   sidebarOpen: false,
   sidebarTab: 'toc',
   scrollSync: true,
+  scrollOwner: null,
+  scrollOwnerTimer: null,
+  suppressEditScrollUntil: 0,
+  suppressViewScrollUntil: 0,
   zoom: 1.0,
   filePath: '',
   baseDir: '',
@@ -171,7 +175,7 @@ const editor = createEditor(paneEdit, {
     scheduleRender(text);
   },
   onScroll() {
-    if (!state.scrollSync || state.mode !== 'split' || state.isSyncingScroll) return;
+    if (!state.scrollSync || state.mode !== 'split') return;
     syncViewToEditor();
   },
 });
@@ -518,66 +522,129 @@ async function renderMermaidBlocks() {
   }
 }
 
-// ---------- Scroll Sync ----------
+// ---------- Scroll Sync (Monotonic Fractional Bidirectional) ----------
+function claimScrollOwner(pane) {
+  state.scrollOwner = pane;
+  clearTimeout(state.scrollOwnerTimer);
+  state.scrollOwnerTimer = setTimeout(() => {
+    state.scrollOwner = null;
+  }, 220);
+}
+
+for (const ev of ['pointerenter', 'wheel', 'touchstart', 'mousedown']) {
+  paneEdit.addEventListener(ev, () => claimScrollOwner('edit'), { passive: true });
+  paneView.addEventListener(ev, () => claimScrollOwner('view'), { passive: true });
+}
+
 function getViewLineAnchors() {
+  const paneRect = paneView.getBoundingClientRect();
+  const scrollTop = paneView.scrollTop;
+  const maxViewScroll = Math.max(0, paneView.scrollHeight - paneView.clientHeight);
+  const maxLine = Math.max(1, editor.getTotalLines() - 1);
+
   const nodes = previewEl.querySelectorAll('[data-line]');
-  const anchors = [];
-  const baseTop = previewEl.getBoundingClientRect().top - paneView.scrollTop;
+  const raw = [];
   for (const node of nodes) {
     const line = Number(node.getAttribute('data-line'));
-    if (Number.isFinite(line)) {
-      anchors.push({ line, top: node.getBoundingClientRect().top - baseTop });
+    if (Number.isFinite(line) && line >= 0) {
+      const top = node.getBoundingClientRect().top - paneRect.top + scrollTop;
+      raw.push({ line, top: Math.max(0, top) });
     }
   }
-  return anchors.sort((a, b) => a.line - b.line);
+  raw.sort((a, b) => a.line - b.line);
+
+  // Deduplicate identical lines and enforce strictly monotonic non-decreasing top
+  const anchors = [{ line: 0, top: 0 }];
+  for (const item of raw) {
+    const prev = anchors[anchors.length - 1];
+    if (item.line === prev.line) continue;
+    anchors.push({ line: item.line, top: Math.max(prev.top, item.top) });
+  }
+  const last = anchors[anchors.length - 1];
+  if (last.line < maxLine) {
+    anchors.push({ line: maxLine, top: Math.max(last.top, maxViewScroll) });
+  } else if (last.top < maxViewScroll) {
+    last.top = maxViewScroll;
+  }
+  return anchors;
 }
 
 function syncViewToEditor() {
-  const anchors = getViewLineAnchors();
-  if (anchors.length === 0) return;
-  const line = editor.getTopVisibleLine();
+  if (!state.scrollSync || state.mode !== 'split') return;
+  if (performance.now() < state.suppressEditScrollUntil) return;
+  if (state.scrollOwner === 'view') return;
+
+  const editTop = editor.getScrollTop();
+  const editMax = editor.getMaxScrollTop();
+  const viewMax = Math.max(0, paneView.scrollHeight - paneView.clientHeight);
+
   let targetTop = 0;
-  if (line <= anchors[0].line) targetTop = anchors[0].top;
-  else if (line >= anchors[anchors.length - 1].line) targetTop = paneView.scrollHeight * editor.getScrollRatio();
-  else {
+  if (editTop <= 2) {
+    targetTop = 0;
+  } else if (editMax > 0 && editTop >= editMax - 2) {
+    targetTop = viewMax;
+  } else {
+    const anchors = getViewLineAnchors();
+    const line = editor.getTopVisibleLineFloat();
+    targetTop = anchors[anchors.length - 1].top;
     for (let i = 0; i < anchors.length - 1; i++) {
       const a = anchors[i];
       const b = anchors[i + 1];
       if (line >= a.line && line <= b.line) {
-        targetTop = a.top + ((line - a.line) / Math.max(1, b.line - a.line)) * (b.top - a.top);
+        const span = Math.max(0.0001, b.line - a.line);
+        targetTop = a.top + ((line - a.line) / span) * (b.top - a.top);
         break;
       }
     }
   }
-  state.isSyncingScroll = true;
-  paneView.scrollTop = Math.max(0, targetTop - 16);
-  requestAnimationFrame(() => { state.isSyncingScroll = false; });
+
+  const clamped = Math.max(0, Math.min(viewMax, targetTop));
+  if (Math.abs(paneView.scrollTop - clamped) < 1.5) return;
+  state.suppressViewScrollUntil = performance.now() + 140;
+  paneView.scrollTop = clamped;
 }
 
 function syncEditorToView() {
+  if (!state.scrollSync || state.mode !== 'split') return;
+  if (performance.now() < state.suppressViewScrollUntil) return;
+  if (state.scrollOwner === 'edit') return;
+
+  const viewTop = paneView.scrollTop;
+  const viewMax = Math.max(0, paneView.scrollHeight - paneView.clientHeight);
+  const editMax = editor.getMaxScrollTop();
+
+  if (viewTop <= 2) {
+    if (editor.getScrollTop() < 1.5) return;
+    state.suppressEditScrollUntil = performance.now() + 140;
+    editor.setScrollTop(0);
+    return;
+  }
+  if (viewMax > 0 && viewTop >= viewMax - 2) {
+    if (Math.abs(editor.getScrollTop() - editMax) < 1.5) return;
+    state.suppressEditScrollUntil = performance.now() + 140;
+    editor.setScrollTop(editMax);
+    return;
+  }
+
   const anchors = getViewLineAnchors();
-  if (anchors.length === 0) return;
-  const st = paneView.scrollTop + 16;
-  let line = 0;
-  if (st <= anchors[0].top) line = anchors[0].line;
-  else if (st >= anchors[anchors.length - 1].top) line = anchors[anchors.length - 1].line;
-  else {
-    for (let i = 0; i < anchors.length - 1; i++) {
-      const a = anchors[i];
-      const b = anchors[i + 1];
-      if (st >= a.top && st <= b.top) {
-        line = a.line + ((st - a.top) / Math.max(1, b.top - a.top)) * (b.line - a.line);
-        break;
-      }
+  let lineFloat = anchors[anchors.length - 1].line;
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const a = anchors[i];
+    const b = anchors[i + 1];
+    if (viewTop >= a.top && viewTop <= b.top) {
+      const span = b.top - a.top;
+      lineFloat = span > 0.5
+        ? a.line + ((viewTop - a.top) / span) * (b.line - a.line)
+        : a.line;
+      break;
     }
   }
-  state.isSyncingScroll = true;
-  editor.scrollToLine(line);
-  requestAnimationFrame(() => { state.isSyncingScroll = false; });
+  state.suppressEditScrollUntil = performance.now() + 140;
+  editor.scrollToLineFloat(lineFloat);
 }
 
 paneView.addEventListener('scroll', () => {
-  if (!state.scrollSync || state.mode !== 'split' || state.isSyncingScroll) return;
+  if (!state.scrollSync || state.mode !== 'split') return;
   syncEditorToView();
 });
 
@@ -1620,6 +1687,11 @@ function setSidebarTab(tab) {
 function toggleScrollSync() {
   state.scrollSync = !state.scrollSync;
   btnSync.classList.toggle('active', state.scrollSync);
+  if (state.scrollSync && state.mode === 'split') {
+    state.scrollOwner = 'edit';
+    state.suppressEditScrollUntil = 0;
+    syncViewToEditor();
+  }
   showToast(state.scrollSync ? 'Scroll sync ON' : 'Scroll sync OFF');
 }
 

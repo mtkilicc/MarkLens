@@ -153,16 +153,56 @@ export function createEditor(parent, { onChange, onScroll, theme = 'light' }) {
       });
       return true;
     },
+    getTotalLines() {
+      return view.state.doc.lines;
+    },
+    getScrollTop() {
+      return view.scrollDOM.scrollTop;
+    },
+    getMaxScrollTop() {
+      const el = view.scrollDOM;
+      return Math.max(0, el.scrollHeight - el.clientHeight);
+    },
+    setScrollTop(px) {
+      const el = view.scrollDOM;
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      const target = Math.max(0, Math.min(max, px));
+      if (Math.abs(el.scrollTop - target) >= 1) {
+        el.scrollTop = target;
+      }
+    },
     getTopVisibleLine() {
       const scrollTop = view.scrollDOM.scrollTop;
       const block = view.lineBlockAtHeight(scrollTop);
       return view.state.doc.lineAt(block.from).number - 1;
+    },
+    getTopVisibleLineFloat() {
+      const scrollTop = view.scrollDOM.scrollTop;
+      if (scrollTop <= 0) return 0;
+      const block = view.lineBlockAtHeight(scrollTop);
+      const lineIdx = view.state.doc.lineAt(block.from).number - 1;
+      const frac = block.height > 0 ? Math.min(1, Math.max(0, (scrollTop - block.top) / block.height)) : 0;
+      return lineIdx + frac;
     },
     scrollToLine(zeroBasedLine) {
       const lineNum = Math.max(1, Math.min(view.state.doc.lines, Math.round(zeroBasedLine) + 1));
       const line = view.state.doc.line(lineNum);
       const block = view.lineBlockAt(line.from);
       view.scrollDOM.scrollTop = Math.max(0, block.top - 12);
+    },
+    scrollToLineFloat(zeroBasedLineFloat) {
+      const el = view.scrollDOM;
+      const maxLine = Math.max(0, view.state.doc.lines - 1);
+      const clamped = Math.max(0, Math.min(maxLine, zeroBasedLineFloat));
+      const baseIdx = Math.floor(clamped);
+      const frac = clamped - baseIdx;
+      const line = view.state.doc.line(baseIdx + 1);
+      const block = view.lineBlockAt(line.from);
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      const target = Math.max(0, Math.min(maxScroll, block.top + frac * block.height));
+      if (Math.abs(el.scrollTop - target) >= 1) {
+        el.scrollTop = target;
+      }
     },
     getScrollRatio() {
       const el = view.scrollDOM;
