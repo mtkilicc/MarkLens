@@ -325,6 +325,9 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
             if let Some(v) = opt_str_vec(&args, "excludePatterns") {
                 rule.exclude_patterns = v;
             }
+            if let Some(iso) = args.get("isolated").and_then(Value::as_bool) {
+                rule.isolated = iso;
+            }
             let st = engine.update_folder_rule(rule)?;
             let do_reindex = args.get("reindex").and_then(Value::as_bool).unwrap_or(true);
             if do_reindex {
@@ -387,6 +390,10 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
                     .get("includeContent")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+                include_isolated: args
+                    .get("includeIsolated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 mode,
             };
             let hits = engine.search_filtered(&query, top_k, filter).await?;
@@ -406,6 +413,10 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
             let filter = SearchFilter {
                 folder: opt_str(&args, "folder"),
                 collection: opt_str(&args, "collection"),
+                include_isolated: args
+                    .get("includeIsolated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 ..Default::default()
             };
             let docs = engine
@@ -420,6 +431,10 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
                 tag: opt_str(&args, "tag"),
                 extension: opt_str(&args, "extension"),
                 include_content: false,
+                include_isolated: args
+                    .get("includeIsolated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 mode: SearchMode::Hybrid,
             };
             let query = opt_str(&args, "query");
@@ -461,6 +476,10 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
             let filter = SearchFilter {
                 folder: opt_str(&args, "folder"),
                 collection: opt_str(&args, "collection"),
+                include_isolated: args
+                    .get("includeIsolated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 ..Default::default()
             };
             let tags = engine.list_tags(filter)?;
@@ -470,9 +489,11 @@ async fn call_tool(engine: &VectorEngine, name: &str, args: Value) -> Result<Val
             let mut cfg = engine.status()?.stats.config;
             if let Some(p) = opt_str(&args, "provider") {
                 cfg.provider = match p.trim().to_ascii_lowercase().as_str() {
-                    "fast_local_hash" | "local" | "hash" => EmbedderProvider::FastLocalHash,
                     "onnx_multilingual" | "onnx" => EmbedderProvider::OnnxMultilingual,
                     "local_http" | "http" => EmbedderProvider::LocalHttp,
+                    "fast_local_hash" | "local" | "hash" => {
+                        return Err("fast_local_hash has been removed. Use 'onnx_multilingual' (default) or 'local_http'.".to_string())
+                    }
                     other => return Err(format!("Unknown provider: {other}")),
                 };
             }
@@ -551,6 +572,7 @@ fn tool_definitions() -> Value {
                     "excludeExtensions": { "type": "array", "items": { "type": "string" } },
                     "includePatterns": { "type": "array", "items": { "type": "string" }, "description": "Optional glob allowlist (e.g. ['guides/**'])" },
                     "excludePatterns": { "type": "array", "items": { "type": "string" }, "description": "Glob exclusions (e.g. ['draft*', 'Archive/**'])" },
+                    "isolated": { "type": "boolean", "description": "Exclude from unfiltered searches unless explicitly scoped by folder or collection" },
                     "reindex": { "type": "boolean", "description": "Run incremental reindex immediately (default true)" }
                 },
                 "required": ["path"]
@@ -604,7 +626,8 @@ fn tool_definitions() -> Value {
                     "collection": { "type": "string" },
                     "tag": { "type": "string" },
                     "extension": { "type": "string" },
-                    "includeContent": { "type": "boolean", "description": "Include full matching chunk text (default true)" }
+                    "includeContent": { "type": "boolean", "description": "Include full matching chunk text (default true)" },
+                    "includeIsolated": { "type": "boolean", "description": "Include isolated folders in results (default false)" }
                 },
                 "required": ["query"]
             }
@@ -619,7 +642,8 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string" },
                     "topK": { "type": "integer", "minimum": 1, "maximum": 30 },
                     "folder": { "type": "string" },
-                    "collection": { "type": "string" }
+                    "collection": { "type": "string" },
+                    "includeIsolated": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -635,7 +659,8 @@ fn tool_definitions() -> Value {
                     "extension": { "type": "string" },
                     "query": { "type": "string", "description": "Substring match against path or title" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
-                    "offset": { "type": "integer", "minimum": 0 }
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "includeIsolated": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -661,7 +686,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
-                    "collection": { "type": "string" }
+                    "collection": { "type": "string" },
+                    "includeIsolated": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -671,7 +697,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "provider": { "type": "string", "enum": ["fast_local_hash", "onnx_multilingual", "local_http"] },
+                    "provider": { "type": "string", "enum": ["onnx_multilingual", "local_http"] },
                     "indexedExtensions": { "type": "array", "items": { "type": "string" } },
                     "excludeExtensions": { "type": "array", "items": { "type": "string" } },
                     "excludePatterns": { "type": "array", "items": { "type": "string" } },
@@ -715,7 +741,7 @@ mod tests {
         let file_draft = docs_dir.join("draft-temp.md");
         std::fs::write(&file_draft, "# Draft\nShould be excluded.\n").unwrap();
 
-        let engine = VectorEngine::new(data_dir).unwrap();
+        let engine = VectorEngine::new_for_tests(data_dir).unwrap();
 
         // 1. initialize
         let init_res = handle_rpc_request(

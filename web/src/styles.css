@@ -1224,6 +1224,34 @@ html[data-theme="dark"] .app.a4-mode .pane-view {
   background: var(--bg-active);
   color: var(--accent);
 }
+.vec-stale-banner {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+  border-radius: 6px;
+  padding: 5px 7px;
+  flex-shrink: 0;
+}
+.rule-pill.pill-isolated {
+  background: color-mix(in srgb, #9a6700 14%, transparent);
+  color: var(--warning);
+  border-color: color-mix(in srgb, #9a6700 32%, transparent);
+}
+.vec-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin: 6px 0 2px;
+  cursor: pointer;
+}
+.vec-checkbox-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 .vec-semantic-hint {
   font-size: 10px;
   line-height: 1.35;

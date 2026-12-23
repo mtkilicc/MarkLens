@@ -101,13 +101,12 @@
             <button type="button" class="vec-mode-btn" data-search-mode="exact" title="Exact keyword / &quot;quoted phrase&quot; match (instant)">Exact</button>
             <button type="button" class="vec-mode-btn" data-search-mode="semantic" title="Pure vector similarity ranking">Semantic</button>
           </div>
-          <div id="vec-semantic-hint" class="vec-semantic-hint hidden">Tip: Switch Embedding Engine to ONNX or Local Endpoint for conceptual synonym matching.</div>
           <div class="vec-scope-row">
             <select id="vec-scope" class="vec-scope-select" aria-label="Search scope" title="Limit search to a folder or collection"></select>
             <button id="btn-vec-scope-pick" class="explorer-icon-btn" title="Pick any subfolder to search inside…" aria-label="Pick folder scope">📁</button>
             <button id="btn-vec-scope-clear" class="explorer-icon-btn hidden" title="Clear folder limit (All indexed)" aria-label="Clear scope">×</button>
           </div>
-
+          <div id="vec-stale-banner" class="vec-stale-banner hidden"></div>
           <div id="vec-results-meta" class="vec-results-meta hidden"></div>
           <div id="vec-results" class="vec-results">
             <div class="vec-empty">Add a folder below and index to search across your notes.</div>
@@ -158,13 +157,12 @@
 
               <label class="vec-label" for="vec-provider">Embedding Engine</label>
               <select id="vec-provider" class="vec-select">
-                <option value="fast_local_hash">Fast Local (Zero Download, Offline)</option>
-                <option value="onnx_multilingual">Offline Multilingual ONNX (TR/EN, E5-Small)</option>
+                <option value="onnx_multilingual">Offline Multilingual ONNX (E5-Small, Default)</option>
                 <option value="local_http">Local Endpoint (oMLX / Ollama / OpenAI-compat)</option>
               </select>
 
               <div id="vec-onnx-box" class="vec-subbox hidden">
-                <div class="vec-hint">First run caches MultilingualE5Small locally inside app data (~118 MB). Zero data leaves your machine.</div>
+                <div class="vec-hint">Offline Multilingual E5-Small (384-dim, TR/EN + 100 languages). Cached once locally in app data; zero data leaves your machine.</div>
                 <button id="btn-vec-init-onnx" class="small-btn">Load / Download ONNX Model</button>
               </div>
 
@@ -172,7 +170,7 @@
                 <label class="vec-label" for="vec-endpoint">Endpoint URL</label>
                 <input id="vec-endpoint" type="text" class="vec-input" placeholder="http://127.0.0.1:8000/v1/embeddings">
                 <label class="vec-label" for="vec-model">Model Name</label>
-                <input id="vec-model" type="text" class="vec-input" placeholder="text-embedding-3-small">
+                <input id="vec-model" type="text" class="vec-input" placeholder="e.g. nomic-embed-text, bge-m3">
                 <label class="vec-label" for="vec-apikey">API Key (optional)</label>
                 <input id="vec-apikey" type="password" class="vec-input" placeholder="Optional bearer token">
                 <button id="btn-vec-save-cfg" class="small-btn">Save Endpoint</button>

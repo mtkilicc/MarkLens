@@ -36,6 +36,14 @@ const SKIPPED_DIRS: &[&str] = &[
     ".tox",
     ".nuxt",
     ".svelte-kit",
+    "go-modcache",
+    "vendor",
+    "bower_components",
+    ".terraform",
+    ".direnv",
+    ".pnpm-store",
+    ".yarn",
+    ".npm",
 ];
 
 pub fn is_markdown_path(path: &Path) -> bool {

@@ -1,12 +1,18 @@
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use fastembed::{
+    InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(test)]
 use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const LOCAL_HASH_DIM: usize = 384;
+pub const ONNX_MODEL_ID: &str = "onnx-multilingual-e5-small-384";
 pub const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB
+const MAX_ONNX_DOC_CHARS: usize = 1200;
+const MAX_ONNX_QUERY_CHARS: usize = 512;
+const ONNX_BATCH_SIZE: usize = 32;
 
 const BINARY_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tiff", "tif", "heic",
@@ -19,19 +25,43 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "dmg", "pkg", "iso", "msi", "deb", "appimage", "ds_store",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbedderProvider {
-    FastLocalHash,
+    #[default]
     OnnxMultilingual,
     LocalHttp,
 }
 
-impl Default for EmbedderProvider {
-    fn default() -> Self {
-        // Instant zero-download startup; user can enable/download ONNX or point to oMLX/Ollama anytime.
-        Self::FastLocalHash
+impl<'de> Deserialize<'de> for EmbedderProvider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            // Auto-migrate legacy hash configs cleanly to multilingual ONNX
+            "onnx_multilingual" | "onnx" | "fast_local_hash" | "local" | "hash" => {
+                Ok(Self::OnnxMultilingual)
+            }
+            "local_http" | "http" => Ok(Self::LocalHttp),
+            other => Err(serde::de::Error::custom(format!(
+                "Unknown embedding provider: {other}"
+            ))),
+        }
     }
+}
+
+pub fn default_shared_models_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("MARKLENS_MODELS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::data_dir()
+        .map(|d| d.join("com.marklens.desktop").join("models"))
+        .unwrap_or_else(|| std::env::temp_dir().join("marklens-models"))
 }
 
 fn default_indexed_extensions() -> Vec<String> {
@@ -50,6 +80,11 @@ fn default_exclude_patterns() -> Vec<String> {
         "build",
         ".obsidian",
         ".next",
+        "go-modcache",
+        "pkg/mod",
+        "vendor",
+        ".terraform",
+        "bower_components",
     ]
     .into_iter()
     .map(String::from)
@@ -70,6 +105,8 @@ pub struct FolderRule {
     pub include_patterns: Vec<String>,
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub isolated: bool,
 }
 
 impl FolderRule {
@@ -81,6 +118,7 @@ impl FolderRule {
             exclude_extensions: Vec::new(),
             include_patterns: Vec::new(),
             exclude_patterns: Vec::new(),
+            isolated: false,
         }
     }
 }
@@ -104,9 +142,9 @@ pub struct EmbedderConfig {
 impl Default for EmbedderConfig {
     fn default() -> Self {
         Self {
-            provider: EmbedderProvider::FastLocalHash,
+            provider: EmbedderProvider::OnnxMultilingual,
             endpoint_url: "http://127.0.0.1:8000/v1/embeddings".to_string(),
-            model_name: "text-embedding-3-small".to_string(),
+            model_name: String::new(),
             api_key: String::new(),
             indexed_extensions: default_indexed_extensions(),
             exclude_extensions: Vec::new(),
@@ -488,8 +526,7 @@ impl EmbedderConfig {
 
     pub fn model_id(&self) -> String {
         match self.provider {
-            EmbedderProvider::FastLocalHash => format!("fast-local-hash-{LOCAL_HASH_DIM}"),
-            EmbedderProvider::OnnxMultilingual => "onnx-multilingual-e5-small-384".to_string(),
+            EmbedderProvider::OnnxMultilingual => ONNX_MODEL_ID.to_string(),
             EmbedderProvider::LocalHttp => {
                 format!("http:{}:{}", self.endpoint_url.trim(), self.model_name.trim())
             }
@@ -497,10 +534,19 @@ impl EmbedderConfig {
     }
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
 #[derive(Clone)]
 pub struct Embedder {
     onnx_cache_dir: PathBuf,
     onnx_model: Arc<Mutex<Option<TextEmbedding>>>,
+    #[cfg(test)]
+    use_mock: bool,
 }
 
 impl Embedder {
@@ -508,10 +554,25 @@ impl Embedder {
         Self {
             onnx_cache_dir: models_dir,
             onnx_model: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            use_mock: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_mock_for_tests(models_dir: PathBuf) -> Self {
+        Self {
+            onnx_cache_dir: models_dir,
+            onnx_model: Arc::new(Mutex::new(None)),
+            use_mock: true,
         }
     }
 
     pub fn is_onnx_loaded(&self) -> bool {
+        #[cfg(test)]
+        if self.use_mock {
+            return true;
+        }
         self.onnx_model
             .lock()
             .map(|g| g.is_some())
@@ -519,7 +580,24 @@ impl Embedder {
     }
 
     pub fn init_onnx(&self) -> Result<(), String> {
-        std::fs::create_dir_all(&self.onnx_cache_dir).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if self.use_mock {
+            return Ok(());
+        }
+        let dir = self.onnx_cache_dir.join("intfloat-multilingual-e5-small");
+        let model_path = dir.join("model.onnx");
+        let tok_path = dir.join("tokenizer.json");
+        let cfg_path = dir.join("config.json");
+        let spec_path = dir.join("special_tokens_map.json");
+        let tcfg_path = dir.join("tokenizer_config.json");
+        if !model_path.is_file()
+            || !tok_path.is_file()
+            || !cfg_path.is_file()
+            || !spec_path.is_file()
+            || !tcfg_path.is_file()
+        {
+            return Err("MultilingualE5Small ONNX files not yet downloaded.".to_string());
+        }
         let mut guard = self
             .onnx_model
             .lock()
@@ -527,12 +605,120 @@ impl Embedder {
         if guard.is_some() {
             return Ok(());
         }
-        let opts = TextInitOptions::new(EmbeddingModel::MultilingualE5Small)
-            .with_cache_dir(self.onnx_cache_dir.clone())
-            .with_show_download_progress(false);
-        let model = TextEmbedding::try_new(opts)
-            .map_err(|e| format!("Failed to initialize MultilingualE5Small ONNX model: {e}"))?;
+        let onnx_file = std::fs::read(&model_path)
+            .map_err(|e| format!("Failed reading {}: {e}", model_path.display()))?;
+        let tokenizer_files = TokenizerFiles {
+            tokenizer_file: std::fs::read(&tok_path)
+                .map_err(|e| format!("Failed reading tokenizer.json: {e}"))?,
+            config_file: std::fs::read(&cfg_path)
+                .map_err(|e| format!("Failed reading config.json: {e}"))?,
+            special_tokens_map_file: std::fs::read(&spec_path)
+                .map_err(|e| format!("Failed reading special_tokens_map.json: {e}"))?,
+            tokenizer_config_file: std::fs::read(&tcfg_path)
+                .map_err(|e| format!("Failed reading tokenizer_config.json: {e}"))?,
+        };
+        let mut user_model = UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files);
+        user_model.pooling = Some(Pooling::Mean);
+        let opts = InitOptionsUserDefined::default();
+        let model = TextEmbedding::try_new_from_user_defined(user_model, opts).map_err(|e| {
+            use std::error::Error as _;
+            let cause = e.source().map(|s| format!(": {s}")).unwrap_or_default();
+            format!("Failed to initialize MultilingualE5Small ONNX model: {e}{cause}")
+        })?;
         *guard = Some(model);
+        Ok(())
+    }
+
+    pub async fn ensure_onnx_ready(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.use_mock {
+            return Ok(());
+        }
+        if self.is_onnx_loaded() {
+            return Ok(());
+        }
+        self.download_onnx_files_if_missing().await?;
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.init_onnx())
+            .await
+            .map_err(|e| format!("ONNX init task failed: {e}"))?
+    }
+
+    /// Download public MultilingualE5Small ONNX files directly via unauthenticated HTTPS
+    /// (avoids 401 failures caused by stale/expired `~/.cache/huggingface/token` files).
+    async fn download_onnx_files_if_missing(&self) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = self.onnx_cache_dir.join("intfloat-multilingual-e5-small");
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| format!("Failed creating ONNX models dir: {e}"))?;
+
+        const BASE_URL: &str =
+            "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main";
+        const FILES: &[(&str, &str)] = &[
+            ("onnx/model.onnx", "model.onnx"),
+            ("onnx/tokenizer.json", "tokenizer.json"),
+            ("onnx/config.json", "config.json"),
+            ("onnx/special_tokens_map.json", "special_tokens_map.json"),
+            ("onnx/tokenizer_config.json", "tokenizer_config.json"),
+        ];
+
+        let missing: Vec<(&str, &str)> = FILES
+            .iter()
+            .copied()
+            .filter(|(_, local)| {
+                let p = dir.join(local);
+                !p.is_file() || std::fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(true)
+            })
+            .collect();
+
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+
+        for (remote, local) in missing {
+            let url = format!("{BASE_URL}/{remote}");
+            let dest = dir.join(local);
+            let part = dir.join(format!("{local}.part"));
+
+            let mut resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("Failed downloading {local} from HuggingFace: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Failed downloading {local}: HTTP {}",
+                    resp.status()
+                ));
+            }
+            let mut file = tokio::fs::File::create(&part)
+                .await
+                .map_err(|e| format!("Failed creating {}: {e}", part.display()))?;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Stream error downloading {local}: {e}"))?
+            {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| format!("Write error for {local}: {e}"))?;
+            }
+            file.flush()
+                .await
+                .map_err(|e| format!("Flush error for {local}: {e}"))?;
+            drop(file);
+            tokio::fs::rename(&part, &dest)
+                .await
+                .map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
+        }
         Ok(())
     }
 
@@ -549,13 +735,19 @@ impl Embedder {
             return Ok(Vec::new());
         }
         match cfg.provider {
-            EmbedderProvider::FastLocalHash => Ok(texts
-                .iter()
-                .map(|t| l2_normalize(fast_local_hash_embed(t)))
-                .collect()),
             EmbedderProvider::OnnxMultilingual => {
-                let prefixed: Vec<String> =
-                    texts.iter().map(|t| format!("passage: {t}")).collect();
+                #[cfg(test)]
+                if self.use_mock {
+                    return Ok(texts
+                        .iter()
+                        .map(|t| l2_normalize(test_hash_embed(t)))
+                        .collect());
+                }
+                self.ensure_onnx_ready().await?;
+                let prefixed: Vec<String> = texts
+                    .iter()
+                    .map(|t| format!("passage: {}", truncate_chars(t, MAX_ONNX_DOC_CHARS)))
+                    .collect();
                 let this = self.clone();
                 tokio::task::spawn_blocking(move || this.embed_with_onnx(prefixed))
                     .await
@@ -571,9 +763,13 @@ impl Embedder {
         query: &str,
     ) -> Result<Vec<f32>, String> {
         let out = match cfg.provider {
-            EmbedderProvider::FastLocalHash => l2_normalize(fast_local_hash_embed(query)),
             EmbedderProvider::OnnxMultilingual => {
-                let q = format!("query: {query}");
+                #[cfg(test)]
+                if self.use_mock {
+                    return Ok(l2_normalize(test_hash_embed(query)));
+                }
+                self.ensure_onnx_ready().await?;
+                let q = format!("query: {}", truncate_chars(query, MAX_ONNX_QUERY_CHARS));
                 let this = self.clone();
                 let vecs = tokio::task::spawn_blocking(move || this.embed_with_onnx(vec![q]))
                     .await
@@ -607,7 +803,7 @@ impl Embedder {
             .ok_or_else(|| "ONNX model not initialized".to_string())?;
         let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
         let vecs = model
-            .embed(refs, None)
+            .embed(refs, Some(ONNX_BATCH_SIZE))
             .map_err(|e| format!("ONNX embed failed: {e}"))?;
         Ok(vecs.into_iter().map(l2_normalize).collect())
     }
@@ -620,6 +816,9 @@ impl Embedder {
         let url = cfg.endpoint_url.trim();
         if url.is_empty() {
             return Err("Local embedding endpoint URL is empty.".to_string());
+        }
+        if cfg.model_name.trim().is_empty() {
+            return Err("Model name is required for Local Endpoint provider.".to_string());
         }
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
@@ -672,9 +871,10 @@ impl Embedder {
     }
 }
 
-/// Zero-download deterministic multilingual feature-hashing embedder (Unicode words + char trigrams).
-pub fn fast_local_hash_embed(text: &str) -> Vec<f32> {
-    let mut vec = vec![0.0f32; LOCAL_HASH_DIM];
+/// Deterministic test-only vector helper (compiled strictly in unit tests, never in production).
+#[cfg(test)]
+pub fn test_hash_embed(text: &str) -> Vec<f32> {
+    let mut vec = vec![0.0f32; 384];
     let lower = text.to_lowercase();
     let tokens: Vec<String> = lower
         .split(|c: char| !c.is_alphanumeric())
@@ -683,28 +883,26 @@ pub fn fast_local_hash_embed(text: &str) -> Vec<f32> {
         .collect();
 
     for (i, tok) in tokens.iter().enumerate() {
-        // Word unigram (strong weight)
-        add_feature(&mut vec, tok, 2.2);
-        // Word bigram
+        add_test_feature(&mut vec, tok, 2.2);
         if i + 1 < tokens.len() {
             let bg = format!("{}_{}", tok, tokens[i + 1]);
-            add_feature(&mut vec, &bg, 1.1);
+            add_test_feature(&mut vec, &bg, 1.1);
         }
-        // Character 3-grams for Turkish morphology / suffix tolerance
         let chars: Vec<char> = tok.chars().collect();
         if chars.len() >= 3 {
             let padded = format!("<{tok}>");
             let pchars: Vec<char> = padded.chars().collect();
             for win in pchars.windows(3) {
                 let tri: String = win.iter().collect();
-                add_feature(&mut vec, &tri, 0.55);
+                add_test_feature(&mut vec, &tri, 0.55);
             }
         }
     }
     vec
 }
 
-fn add_feature(vec: &mut [f32], feat: &str, weight: f32) {
+#[cfg(test)]
+fn add_test_feature(vec: &mut [f32], feat: &str, weight: f32) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     feat.hash(&mut h);
     let raw = h.finish();
@@ -721,6 +919,19 @@ pub fn l2_normalize(mut v: Vec<f32>) -> Vec<f32> {
         }
     }
     v
+}
+
+#[inline]
+pub fn cosine_similarity_bytes(query: &[f32], blob: &[u8]) -> f32 {
+    if blob.len() != query.len() * 4 || query.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for (q, chunk) in query.iter().zip(blob.chunks_exact(4)) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        sum += q * v;
+    }
+    sum
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {

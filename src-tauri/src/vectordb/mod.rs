@@ -5,8 +5,8 @@ pub mod store;
 use crate::navigator::should_skip_dir;
 use chunker::{extract_outline, extract_section, HeadingOutline};
 use embedder::{
-    has_nul_byte, normalize_ext_list, normalize_pattern_list, Embedder, EmbedderConfig,
-    FolderRule, MAX_INDEX_FILE_BYTES,
+    default_shared_models_dir, has_nul_byte, normalize_ext_list, normalize_pattern_list, Embedder,
+    EmbedderConfig, EmbedderProvider, FolderRule, MAX_INDEX_FILE_BYTES,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use store::{
-    path_matches_prefix, sha256_hex, DocumentSummary, RelatedDoc, SearchFilter, SearchMode,
-    SearchResult, StoreStats, TagCount, VectorStore,
+    now_millis, path_matches_prefix, sha256_hex, DocumentSummary, IndexingState, RelatedDoc,
+    SearchFilter, SearchMode, SearchResult, StoreStats, TagCount, VectorStore,
 };
 use tauri::{AppHandle, Emitter};
 
@@ -63,6 +63,25 @@ pub struct VectorStatus {
     pub stats: StoreStats,
     pub onnx_loaded: bool,
     pub indexing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexing_progress: Option<IndexingState>,
+}
+
+struct IndexingGuard {
+    store: Arc<Mutex<VectorStore>>,
+    local_flag: Arc<Mutex<bool>>,
+    pid: u32,
+}
+
+impl Drop for IndexingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut flag) = self.local_flag.lock() {
+            *flag = false;
+        }
+        if let Ok(store) = self.store.lock() {
+            store.clear_indexing_state(self.pid);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,12 +109,26 @@ pub struct VectorEngine {
 impl VectorEngine {
     pub fn new(app_data_dir: PathBuf) -> Result<Self, String> {
         let db_path = app_data_dir.join("vectors.db");
-        let models_dir = app_data_dir.join("models");
+        let models_dir = default_shared_models_dir();
         let store = VectorStore::open(&db_path)?;
         Ok(Self {
             data_dir: app_data_dir,
             store: Arc::new(Mutex::new(store)),
             embedder: Embedder::new(models_dir),
+            indexing: Arc::new(Mutex::new(false)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_for_tests(app_data_dir: PathBuf) -> Result<Self, String> {
+        let db_path = app_data_dir.join("vectors.db");
+        let models_dir = app_data_dir.join("models");
+        let store = VectorStore::open(&db_path)?;
+        Ok(Self {
+            data_dir: app_data_dir,
+            store: Arc::new(Mutex::new(store)),
+            embedder: Embedder::new_mock_for_tests(models_dir),
             indexing: Arc::new(Mutex::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         })
@@ -110,16 +143,20 @@ impl VectorEngine {
     }
 
     pub fn status(&self) -> Result<VectorStatus, String> {
-        let stats = self
-            .store
-            .lock()
-            .map_err(|_| "Store lock poisoned".to_string())?
-            .stats();
-        let indexing = *self.indexing.lock().unwrap_or_else(|e| e.into_inner());
+        let (stats, persisted) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "Store lock poisoned".to_string())?;
+            (store.stats(), store.get_active_indexing_state())
+        };
+        let local_indexing = *self.indexing.lock().unwrap_or_else(|e| e.into_inner());
+        let indexing = local_indexing || persisted.is_some();
         Ok(VectorStatus {
             stats,
             onnx_loaded: self.embedder.is_onnx_loaded(),
             indexing,
+            indexing_progress: persisted,
         })
     }
 
@@ -191,6 +228,7 @@ impl VectorEngine {
                 existing.exclude_extensions = rule.exclude_extensions;
                 existing.include_patterns = rule.include_patterns;
                 existing.exclude_patterns = rule.exclude_patterns;
+                existing.isolated = rule.isolated;
             } else {
                 rule.path = target_canon;
                 rules.push(rule);
@@ -273,10 +311,7 @@ impl VectorEngine {
     }
 
     pub async fn init_onnx(&self) -> Result<VectorStatus, String> {
-        let emb = self.embedder.clone();
-        tokio::task::spawn_blocking(move || emb.init_onnx())
-            .await
-            .map_err(|e| e.to_string())??;
+        self.embedder.ensure_onnx_ready().await?;
         self.status()
     }
 
@@ -407,6 +442,7 @@ impl VectorEngine {
                 stats: s.stats,
                 onnx_loaded: self.embedder.is_onnx_loaded(),
                 indexing: false,
+                indexing_progress: None,
             }),
             Err(e) => {
                 let _ = app.emit(
@@ -442,20 +478,33 @@ impl VectorEngine {
             }
             *flag = true;
         }
-
-        let res = self
-            .run_reindex_inner(filter_folder, filter_collection, &mut on_progress)
-            .await;
-        if let Ok(mut flag) = self.indexing.lock() {
-            *flag = false;
+        let pid = std::process::id();
+        let _guard = IndexingGuard {
+            store: Arc::clone(&self.store),
+            local_flag: Arc::clone(&self.indexing),
+            pid,
+        };
+        if let Ok(store) = self.store.lock() {
+            let _ = store.set_indexing_state(&IndexingState {
+                active: true,
+                pid,
+                phase: "scanning".to_string(),
+                indexed: 0,
+                skipped: 0,
+                total: 0,
+                heartbeat_ms: now_millis(),
+            });
         }
-        res
+
+        self.run_reindex_inner(filter_folder, filter_collection, pid, &mut on_progress)
+            .await
     }
 
     async fn run_reindex_inner<F>(
         &self,
         filter_folder: Option<&str>,
         filter_collection: Option<&str>,
+        pid: u32,
         on_progress: &mut F,
     ) -> Result<ReindexSummary, String>
     where
@@ -554,7 +603,22 @@ impl VectorEngine {
             (files, seen)
         });
 
+        let mut last_scan_hb = Instant::now();
         while let Some(ev) = rx.recv().await {
+            if last_scan_hb.elapsed() >= Duration::from_millis(1200) {
+                last_scan_hb = Instant::now();
+                if let Ok(store) = self.store.lock() {
+                    let _ = store.set_indexing_state(&IndexingState {
+                        active: true,
+                        pid,
+                        phase: "scanning".to_string(),
+                        indexed: 0,
+                        skipped: 0,
+                        total: ev.total,
+                        heartbeat_ms: now_millis(),
+                    });
+                }
+            }
             on_progress(ev);
         }
         let (files, seen) = scan_handle
@@ -598,6 +662,33 @@ impl VectorEngine {
         let mut indexed = 0usize;
         let mut skipped = 0usize;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_hb = Instant::now() - Duration::from_secs(5);
+        let mut model_load_announced = false;
+
+        struct PendingDoc {
+            p_str: String,
+            mtime: i64,
+            hash: String,
+            title: String,
+            tags: Vec<String>,
+            chunks: Vec<chunker::DocChunk>,
+        }
+        let mut pending_batch: Vec<PendingDoc> = Vec::new();
+        let mut pending_chunk_count = 0usize;
+        const EMBED_BATCH_CHUNKS: usize = 32;
+
+        let flush_batch = |batch: &mut Vec<PendingDoc>,
+                           chunk_count: &mut usize,
+                           indexed_cnt: &mut usize,
+                           announced: &mut bool,
+                           last_emit_t: &mut Instant,
+                           last_hb_t: &mut Instant,
+                           skipped_cnt: usize,
+                           on_prog: &mut F| {
+            // Helper closure cannot be async with mutable borrow; flushed inline below.
+            let _ = (batch, chunk_count, indexed_cnt, announced, last_emit_t, last_hb_t, skipped_cnt, on_prog);
+        };
+        let _ = flush_batch;
 
         for (i, file) in files.iter().enumerate() {
             if self.cancel_flag.load(Ordering::Relaxed) {
@@ -636,6 +727,20 @@ impl VectorEngine {
             if let Some((old_mtime, _)) = existing_mtimes.get(&p_str) {
                 if *old_mtime == mtime {
                     skipped += 1;
+                    if last_hb.elapsed() >= Duration::from_millis(1200) {
+                        last_hb = Instant::now();
+                        if let Ok(store) = self.store.lock() {
+                            let _ = store.set_indexing_state(&IndexingState {
+                                active: true,
+                                pid,
+                                phase: "indexing".to_string(),
+                                indexed,
+                                skipped,
+                                total,
+                                heartbeat_ms: now_millis(),
+                            });
+                        }
+                    }
                     if last_emit.elapsed() >= Duration::from_millis(120) || indexed + skipped == total {
                         last_emit = Instant::now();
                         on_progress(VectorProgressEvent {
@@ -671,9 +776,20 @@ impl VectorEngine {
             }
 
             let (_, title, tags, chunks) = VectorStore::prepare_document_chunks(&raw, file);
-            if !chunks.is_empty() {
-                let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-                let vecs = self.embedder.embed_documents(&cfg, &texts).await?;
+            if chunks.is_empty() {
+                skipped += 1;
+                continue;
+            }
+
+            // Content-hash embedding reuse: identical duplicate files never recompute ONNX vectors!
+            let reused = {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| "Store lock poisoned".to_string())?;
+                store.find_embeddings_by_content_hash(&hash, &model_id, chunks.len())
+            };
+            if let Some(vecs) = reused {
                 let mut store = self
                     .store
                     .lock()
@@ -681,10 +797,101 @@ impl VectorEngine {
                 store.upsert_document(&p_str, mtime, &hash, &title, &tags, &chunks, &vecs, &model_id)?;
                 indexed += 1;
             } else {
-                skipped += 1;
+                pending_chunk_count += chunks.len();
+                pending_batch.push(PendingDoc {
+                    p_str,
+                    mtime,
+                    hash,
+                    title,
+                    tags,
+                    chunks,
+                });
             }
 
-            if last_emit.elapsed() >= Duration::from_millis(120) || indexed + skipped == total {
+            let should_flush = pending_chunk_count >= EMBED_BATCH_CHUNKS || i + 1 == total;
+            if should_flush && !pending_batch.is_empty() {
+                if cfg.provider == EmbedderProvider::OnnxMultilingual
+                    && !self.embedder.is_onnx_loaded()
+                    && !model_load_announced
+                {
+                    model_load_announced = true;
+                    if let Ok(store) = self.store.lock() {
+                        let _ = store.set_indexing_state(&IndexingState {
+                            active: true,
+                            pid,
+                            phase: "loading_model".to_string(),
+                            indexed,
+                            skipped,
+                            total,
+                            heartbeat_ms: now_millis(),
+                        });
+                    }
+                    on_progress(VectorProgressEvent {
+                        phase: "loading_model".to_string(),
+                        indexed,
+                        skipped,
+                        total,
+                        current_file: "MultilingualE5Small ONNX".to_string(),
+                        done: false,
+                        error: None,
+                    });
+                }
+
+                let mut flat_texts: Vec<String> = Vec::with_capacity(pending_chunk_count);
+                for doc in &pending_batch {
+                    for c in &doc.chunks {
+                        flat_texts.push(c.text.clone());
+                    }
+                }
+                let all_vecs = self.embedder.embed_documents(&cfg, &flat_texts).await?;
+                let mut offset = 0usize;
+                {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| "Store lock poisoned".to_string())?;
+                    for doc in pending_batch.drain(..) {
+                        let len = doc.chunks.len();
+                        let slice = &all_vecs[offset..(offset + len)];
+                        store.upsert_document(
+                            &doc.p_str,
+                            doc.mtime,
+                            &doc.hash,
+                            &doc.title,
+                            &doc.tags,
+                            &doc.chunks,
+                            slice,
+                            &model_id,
+                        )?;
+                        offset += len;
+                        indexed += 1;
+                    }
+                }
+                pending_chunk_count = 0;
+                last_hb = Instant::now();
+                if let Ok(store) = self.store.lock() {
+                    let _ = store.set_indexing_state(&IndexingState {
+                        active: true,
+                        pid,
+                        phase: "indexing".to_string(),
+                        indexed,
+                        skipped,
+                        total,
+                        heartbeat_ms: now_millis(),
+                    });
+                }
+                last_emit = Instant::now();
+                on_progress(VectorProgressEvent {
+                    phase: "indexing".to_string(),
+                    indexed,
+                    skipped,
+                    total,
+                    current_file: short_name,
+                    done: false,
+                    error: None,
+                });
+                tokio::task::yield_now().await;
+            } else if last_emit.elapsed() >= Duration::from_millis(120) || indexed + skipped == total {
                 last_emit = Instant::now();
                 on_progress(VectorProgressEvent {
                     phase: "indexing".to_string(),
@@ -701,13 +908,46 @@ impl VectorEngine {
             }
         }
 
+        // Flush any remaining docs (e.g., if last file was skipped/reused while pending_batch was non-empty)
+        if !pending_batch.is_empty() && !self.cancel_flag.load(Ordering::Relaxed) {
+            let mut flat_texts: Vec<String> = Vec::with_capacity(pending_chunk_count);
+            for doc in &pending_batch {
+                for c in &doc.chunks {
+                    flat_texts.push(c.text.clone());
+                }
+            }
+            let all_vecs = self.embedder.embed_documents(&cfg, &flat_texts).await?;
+            let mut offset = 0usize;
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| "Store lock poisoned".to_string())?;
+            for doc in pending_batch.drain(..) {
+                let len = doc.chunks.len();
+                let slice = &all_vecs[offset..(offset + len)];
+                store.upsert_document(
+                    &doc.p_str,
+                    doc.mtime,
+                    &doc.hash,
+                    &doc.title,
+                    &doc.tags,
+                    &doc.chunks,
+                    slice,
+                    &model_id,
+                )?;
+                offset += len;
+                indexed += 1;
+            }
+        }
+
         let pruned = if !scoped {
             let mut store = self
                 .store
                 .lock()
                 .map_err(|_| "Store lock poisoned".to_string())?;
             let n = store.prune_missing_documents(&seen)?;
-            if n >= 50 {
+            let stale_n = store.prune_stale_model_chunks(&model_id).unwrap_or(0);
+            if n + stale_n >= 50 {
                 let _ = store.compact();
             }
             n
@@ -717,13 +957,17 @@ impl VectorEngine {
                 .lock()
                 .map_err(|_| "Store lock poisoned".to_string())?;
             let existing = store.list_documents(
-                &SearchFilter::default(),
+                &SearchFilter {
+                    include_isolated: true,
+                    ..Default::default()
+                },
                 Some(
                     &selected_rules
                         .iter()
                         .map(|r| r.path.clone())
                         .collect::<Vec<_>>(),
                 ),
+                &[],
                 None,
                 100_000,
                 0,
@@ -779,14 +1023,15 @@ impl VectorEngine {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let (cfg, allowed_prefixes) = {
+        let (cfg, allowed_prefixes, excluded_prefixes) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "Store lock poisoned".to_string())?;
             let cfg = store.get_config();
             let prefixes = resolve_collection_prefixes(&store, filter.collection.as_deref());
-            (cfg, prefixes)
+            let excluded = resolve_excluded_isolated_prefixes(&store, &filter);
+            (cfg, prefixes, excluded)
         };
         if let Some(ref p) = allowed_prefixes {
             if p.is_empty() {
@@ -809,6 +1054,7 @@ impl VectorEngine {
             top_k,
             &filter,
             allowed_prefixes.as_deref(),
+            &excluded_prefixes,
         )
     }
 
@@ -829,14 +1075,15 @@ impl VectorEngine {
         top_k: usize,
         filter: SearchFilter,
     ) -> Result<Vec<RelatedDoc>, String> {
-        let (cfg, allowed_prefixes) = {
+        let (cfg, allowed_prefixes, excluded_prefixes) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| "Store lock poisoned".to_string())?;
             let cfg = store.get_config();
             let prefixes = resolve_collection_prefixes(&store, filter.collection.as_deref());
-            (cfg, prefixes)
+            let excluded = resolve_excluded_isolated_prefixes(&store, &filter);
+            (cfg, prefixes, excluded)
         };
         if let Some(ref p) = allowed_prefixes {
             if p.is_empty() {
@@ -872,6 +1119,7 @@ impl VectorEngine {
             top_k,
             &filter,
             allowed_prefixes.as_deref(),
+            &excluded_prefixes,
         )
     }
 
@@ -887,7 +1135,8 @@ impl VectorEngine {
             .lock()
             .map_err(|_| "Store lock poisoned".to_string())?;
         let prefixes = resolve_collection_prefixes(&store, filter.collection.as_deref());
-        store.list_documents(&filter, prefixes.as_deref(), query_substr, limit, offset)
+        let excluded = resolve_excluded_isolated_prefixes(&store, &filter);
+        store.list_documents(&filter, prefixes.as_deref(), &excluded, query_substr, limit, offset)
     }
 
     pub fn list_tags(&self, filter: SearchFilter) -> Result<Vec<TagCount>, String> {
@@ -896,7 +1145,8 @@ impl VectorEngine {
             .lock()
             .map_err(|_| "Store lock poisoned".to_string())?;
         let prefixes = resolve_collection_prefixes(&store, filter.collection.as_deref());
-        store.list_tags(&filter, prefixes.as_deref())
+        let excluded = resolve_excluded_isolated_prefixes(&store, &filter);
+        store.list_tags(&filter, prefixes.as_deref(), &excluded)
     }
 
     pub fn read_document_slice(
@@ -1042,6 +1292,50 @@ pub fn open_in_desktop_app(path: &str) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
         return Ok(target);
     }
+}
+
+fn resolve_excluded_isolated_prefixes(
+    store: &VectorStore,
+    filter: &SearchFilter,
+) -> Vec<String> {
+    if filter.include_isolated {
+        return Vec::new();
+    }
+    let want_col = filter
+        .collection
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let target_folder = filter
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| {
+            std::fs::canonicalize(f)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| f.to_string())
+        });
+
+    store
+        .get_folder_rules()
+        .into_iter()
+        .filter(|r| r.isolated)
+        .filter(|r| {
+            if let Some(ref wc) = want_col {
+                if r.collection.trim().to_lowercase() == *wc {
+                    return false;
+                }
+            }
+            if let Some(ref tf) = target_folder {
+                if path_matches_prefix(tf, &r.path) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|r| r.path)
+        .collect()
 }
 
 fn resolve_collection_prefixes(
@@ -1323,6 +1617,7 @@ mod tests {
             exclude_extensions: vec!["txt".to_string()],
             include_patterns: Vec::new(),
             exclude_patterns: vec!["draft*".to_string(), "Archive/**".to_string()],
+            isolated: false,
         };
         let filtered = collect_files_for_rule(&tmp, &cfg, Some(&rule));
         let fnames: Vec<String> = filtered
@@ -1341,6 +1636,7 @@ mod tests {
             exclude_extensions: Vec::new(),
             include_patterns: vec!["notes/**".to_string()],
             exclude_patterns: Vec::new(),
+            isolated: false,
         };
         let nfiles = collect_files_for_rule(&tmp, &cfg, Some(&only_notes));
         assert_eq!(nfiles.len(), 1);
@@ -1403,7 +1699,7 @@ mod tests {
         let adhoc = base.join("standalone.md");
         std::fs::write(&adhoc, "# Standalone Spec\nSpecial standalone token #spec-note.\n").unwrap();
 
-        let engine = VectorEngine::new(data_dir).unwrap();
+        let engine = VectorEngine::new_for_tests(data_dir).unwrap();
         engine
             .update_folder_rule(FolderRule {
                 path: docs_a.to_string_lossy().to_string(),
@@ -1412,6 +1708,7 @@ mod tests {
                 exclude_extensions: Vec::new(),
                 include_patterns: Vec::new(),
                 exclude_patterns: Vec::new(),
+                isolated: false,
             })
             .unwrap();
         engine
@@ -1422,6 +1719,7 @@ mod tests {
                 exclude_extensions: Vec::new(),
                 include_patterns: Vec::new(),
                 exclude_patterns: Vec::new(),
+                isolated: false,
             })
             .unwrap();
 
@@ -1503,7 +1801,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&docs, docs.join("sub/loop")).unwrap();
 
-        let engine = VectorEngine::new(data).unwrap();
+        let engine = VectorEngine::new_for_tests(data).unwrap();
         engine.add_folder(docs.to_string_lossy().to_string()).unwrap();
 
         let t0 = Instant::now();
@@ -1530,6 +1828,117 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].file_name == "note.md");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn isolated_folder_excluded_from_unfiltered_search_and_opt_in_works() {
+        let base = std::env::temp_dir().join("marklens-isolated-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let pub_dir = base.join("public");
+        let priv_dir = base.join("private");
+        let data = base.join("data");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::write(pub_dir.join("general.md"), "# General\nShared keyword alpha architecture.").unwrap();
+        std::fs::write(priv_dir.join("secret.md"), "# Secret\nShared keyword alpha confidential #priv-tag.").unwrap();
+
+        let engine = VectorEngine::new_for_tests(data).unwrap();
+        engine.add_folder(pub_dir.to_string_lossy().to_string()).unwrap();
+        engine
+            .update_folder_rule(FolderRule {
+                path: priv_dir.to_string_lossy().to_string(),
+                collection: "confidential".to_string(),
+                include_extensions: vec!["md".to_string()],
+                exclude_extensions: Vec::new(),
+                include_patterns: Vec::new(),
+                exclude_patterns: Vec::new(),
+                isolated: true,
+            })
+            .unwrap();
+        engine.reindex_with_progress(None, None, |_| {}).await.unwrap();
+
+        // Unfiltered search excludes isolated folder
+        let hits = engine.search_filtered("alpha", 10, SearchFilter::default()).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_name, "general.md");
+
+        // Unfiltered tags exclude isolated tags
+        let tags = engine.list_tags(SearchFilter::default()).unwrap();
+        assert!(!tags.iter().any(|t| t.tag == "priv-tag"));
+
+        // Explicit collection scope accesses isolated folder
+        let col_hits = engine
+            .search_filtered(
+                "alpha",
+                10,
+                SearchFilter {
+                    collection: Some("confidential".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(col_hits.len(), 1);
+        assert_eq!(col_hits[0].file_name, "secret.md");
+
+        // Explicit include_isolated opt-in returns both
+        let all_hits = engine
+            .search_filtered(
+                "alpha",
+                10,
+                SearchFilter {
+                    include_isolated: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_hits.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cross_process_indexing_state_and_go_modcache_skip() {
+        let base = std::env::temp_dir().join("marklens-xproc-state-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let docs = base.join("ws");
+        let data = base.join("data");
+        std::fs::create_dir_all(docs.join("go-modcache/pkg")).unwrap();
+        std::fs::write(docs.join("clean.md"), "# Clean\nUnique doc content.").unwrap();
+        std::fs::write(docs.join("copy.md"), "# Clean\nUnique doc content.").unwrap();
+        std::fs::write(docs.join("go-modcache/pkg/noise.md"), "# Noise\nShould be skipped.").unwrap();
+
+        let eng_a = VectorEngine::new_for_tests(data.clone()).unwrap();
+        let eng_b = VectorEngine::new_for_tests(data).unwrap();
+        eng_a.add_folder(docs.to_string_lossy().to_string()).unwrap();
+
+        let sum = eng_a.reindex_with_progress(None, None, |_| {}).await.unwrap();
+        assert_eq!(sum.total, 2, "go-modcache must be skipped");
+        assert_eq!(sum.stats.unique_document_count, 1);
+
+        // Simulate active heartbeat written by eng_a; sibling eng_b sees indexing: true
+        eng_a
+            .store
+            .lock()
+            .unwrap()
+            .set_indexing_state(&IndexingState {
+                active: true,
+                pid: 99999,
+                phase: "indexing".to_string(),
+                indexed: 1,
+                skipped: 0,
+                total: 2,
+                heartbeat_ms: now_millis(),
+            })
+            .unwrap();
+        let st_b = eng_b.status().unwrap();
+        assert!(st_b.indexing);
+        assert_eq!(st_b.indexing_progress.as_ref().unwrap().phase, "indexing");
+        eng_a.store.lock().unwrap().clear_indexing_state(99999);
+        assert!(!eng_b.status().unwrap().indexing);
 
         let _ = std::fs::remove_dir_all(&base);
     }

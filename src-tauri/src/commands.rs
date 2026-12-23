@@ -351,6 +351,7 @@ pub async fn vector_search(
     collection: Option<String>,
     tag: Option<String>,
     extension: Option<String>,
+    include_isolated: Option<bool>,
     mode: Option<SearchMode>,
 ) -> Result<Vec<SearchResult>, String> {
     let filter = SearchFilter {
@@ -359,6 +360,7 @@ pub async fn vector_search(
         tag,
         extension,
         include_content: false,
+        include_isolated: include_isolated.unwrap_or(false),
         mode: mode.unwrap_or_default(),
     };
     vector

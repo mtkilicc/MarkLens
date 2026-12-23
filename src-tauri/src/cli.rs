@@ -178,16 +178,17 @@ COMMANDS:
     --exclude-ext <a,b>                  Exclude extensions
     --include-glob <a,b>                 Include glob patterns
     --exclude-glob <a,b>                 Exclude glob patterns (e.g. draft*,Archive/**)
+    --isolated / --no-isolated           Isolate folder from unfiltered searches
     --file / --force / --no-reindex / --json
   reindex [--folder P] [--collection C] [--json]
-  search <QUERY...> [--mode hybrid|exact|semantic] [--top-k N] [--folder P] [--collection C] [--tag T] [--ext E] [--content] [--json]
-  related <PATH> [--top-k N] [--folder P] [--collection C] [--json]
+  search <QUERY...> [--mode hybrid|exact|semantic] [--top-k N] [--folder P] [--collection C] [--tag T] [--ext E] [--content] [--include-isolated] [--json]
+  related <PATH> [--top-k N] [--folder P] [--collection C] [--include-isolated] [--json]
   read <PATH> [--start-line N] [--end-line N] [--heading H] [--outline] [--json]
-  list [--folder P] [--collection C] [--tag T] [--ext E] [--query Q] [--limit N] [--json]
-  tags [--folder P] [--collection C] [--json]
+  list [--folder P] [--collection C] [--tag T] [--ext E] [--query Q] [--limit N] [--include-isolated] [--json]
+  tags [--folder P] [--collection C] [--include-isolated] [--json]
   remove <FOLDER> [--no-prune] [--json]
   compact [--json]                       Reclaim unused SQLite disk space (VACUUM)
-  config [--provider fast_local_hash|onnx_multilingual|local_http]
+  config [--provider onnx_multilingual|local_http]
          [--include-ext a,b] [--exclude-ext a,b] [--exclude-glob a,b]
          [--endpoint URL] [--model NAME] [--json]
   open <PATH>                            Open file in MarkLens desktop GUI",
@@ -248,8 +249,30 @@ async fn run_subcommand(
             } else {
                 println!("Database:   {}", st.stats.db_path);
                 println!("Size:       {}", format_bytes(st.stats.db_size_bytes));
-                println!("Documents:  {} ({} chunks)", st.stats.document_count, st.stats.chunk_count);
-                println!("Engine:     {:?} ({})", st.stats.config.provider, st.stats.config.model_id());
+                println!(
+                    "Documents:  {} ({} unique, {} chunks)",
+                    st.stats.document_count, st.stats.unique_document_count, st.stats.chunk_count
+                );
+                if st.stats.stale_document_count > 0 {
+                    println!(
+                        "Stale docs: {} (run `marklens reindex` to upgrade embeddings)",
+                        st.stats.stale_document_count
+                    );
+                }
+                println!("Engine:     {:?} ({})", st.stats.config.provider, st.stats.active_model);
+                if st.indexing {
+                    if let Some(ref p) = st.indexing_progress {
+                        println!(
+                            "Indexing:   active ({}, {}/{} processed, {} updated)",
+                            p.phase,
+                            p.indexed + p.skipped,
+                            p.total,
+                            p.indexed
+                        );
+                    } else {
+                        println!("Indexing:   active");
+                    }
+                }
                 println!("Global ext: {}", st.stats.config.indexed_extensions.join(", "));
                 if !st.stats.folder_rules.is_empty() {
                     println!("Folders:");
@@ -259,7 +282,8 @@ async fn run_subcommand(
                         } else {
                             format!(" [@{}]", r.collection)
                         };
-                        println!("  - {}{}", r.path, col);
+                        let iso = if r.isolated { " [isolated]" } else { "" };
+                        println!("  - {}{}{}", r.path, col, iso);
                     }
                 }
                 if !st.stats.standalone_files.is_empty() {
@@ -314,6 +338,11 @@ async fn run_subcommand(
             }
             if let Some(v) = flag_csv(args, "--exclude-glob") {
                 rule.exclude_patterns = v;
+            }
+            if has_flag(args, "--isolated") {
+                rule.isolated = true;
+            } else if has_flag(args, "--no-isolated") {
+                rule.isolated = false;
             }
             let st = engine.update_folder_rule(rule)?;
             if has_flag(args, "--no-reindex") {
@@ -386,6 +415,7 @@ async fn run_subcommand(
                 tag: flag_val(args, "--tag"),
                 extension: flag_val(args, "--ext"),
                 include_content: has_flag(args, "--content"),
+                include_isolated: has_flag(args, "--include-isolated"),
                 mode,
             };
             let hits = engine.search_filtered(&query, top_k, filter).await?;
@@ -425,6 +455,7 @@ async fn run_subcommand(
             let filter = SearchFilter {
                 folder: flag_val(args, "--folder"),
                 collection: flag_val(args, "--collection"),
+                include_isolated: has_flag(args, "--include-isolated"),
                 ..Default::default()
             };
             let docs = engine.related_filtered(&path, None, top_k, filter).await?;
@@ -472,6 +503,7 @@ async fn run_subcommand(
                 tag: flag_val(args, "--tag"),
                 extension: flag_val(args, "--ext"),
                 include_content: false,
+                include_isolated: has_flag(args, "--include-isolated"),
                 mode: SearchMode::Hybrid,
             };
             let query = flag_val(args, "--query");
@@ -492,6 +524,7 @@ async fn run_subcommand(
             let filter = SearchFilter {
                 folder: flag_val(args, "--folder"),
                 collection: flag_val(args, "--collection"),
+                include_isolated: has_flag(args, "--include-isolated"),
                 ..Default::default()
             };
             let tags = engine.list_tags(filter)?;
@@ -536,9 +569,11 @@ async fn run_subcommand(
             let mut cfg = engine.status()?.stats.config;
             if let Some(p) = flag_val(args, "--provider") {
                 cfg.provider = match p.trim().to_ascii_lowercase().as_str() {
-                    "fast_local_hash" | "local" | "hash" => EmbedderProvider::FastLocalHash,
                     "onnx_multilingual" | "onnx" => EmbedderProvider::OnnxMultilingual,
                     "local_http" | "http" => EmbedderProvider::LocalHttp,
+                    "fast_local_hash" | "local" | "hash" => {
+                        return Err("fast_local_hash has been removed. Use 'onnx_multilingual' (default) or 'local_http'.".to_string())
+                    }
                     other => return Err(format!("Unknown provider: {other}")),
                 };
             }

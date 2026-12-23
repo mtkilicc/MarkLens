@@ -107,7 +107,7 @@ const btnVecScopePick = document.getElementById('btn-vec-scope-pick');
 const btnVecScopeClear = document.getElementById('btn-vec-scope-clear');
 const vecDbSizeEl = document.getElementById('vec-db-size');
 const btnVecCompact = document.getElementById('btn-vec-compact');
-const vecSemanticHintEl = document.getElementById('vec-semantic-hint');
+const vecStaleBannerEl = document.getElementById('vec-stale-banner');
 const btnVecReindex = document.getElementById('btn-vec-reindex');
 const btnVecClear = document.getElementById('btn-vec-clear');
 const vecResultsMetaEl = document.getElementById('vec-results-meta');
@@ -1587,16 +1587,13 @@ function syncProviderBoxes() {
   const p = vecProviderEl.value;
   vecOnnxBoxEl.classList.toggle('hidden', p !== 'onnx_multilingual');
   vecHttpBoxEl.classList.toggle('hidden', p !== 'local_http');
-  if (vecSemanticHintEl) {
-    vecSemanticHintEl.classList.toggle(
-      'hidden',
-      !(state.vecSearchMode === 'semantic' && p === 'fast_local_hash')
-    );
-  }
 }
 
 function buildRulePills(rule) {
   const pills = [];
+  if (rule.isolated) {
+    pills.push({ text: 'isolated', cls: 'pill-isolated' });
+  }
   if (rule.collection?.trim()) {
     pills.push({ text: `@${rule.collection.trim()}`, cls: 'col' });
   }
@@ -1691,18 +1688,47 @@ function renderVecStatus(st, { preserveEditor = false } = {}) {
   if (!st) return;
   state.vecStatus = st;
   const docs = st.stats.documentCount;
+  const uniqueDocs = Number.isFinite(st.stats.uniqueDocumentCount) ? st.stats.uniqueDocumentCount : docs;
+  const staleDocs = Number(st.stats.staleDocumentCount || 0);
   const chunks = st.stats.chunkCount;
   const sizeStr = formatBytes(st.stats.dbSizeBytes || 0);
-  vecCountBadgeEl.textContent = `${docs} docs · ${sizeStr}`;
-  vecCountBadgeEl.title = `${docs} docs · ${chunks} chunks · ${sizeStr}`;
-  statusVecEl.textContent = `Vec: ${docs} · ${sizeStr}`;
+  vecCountBadgeEl.textContent = uniqueDocs < docs ? `${uniqueDocs}/${docs} docs · ${sizeStr}` : `${docs} docs · ${sizeStr}`;
+  vecCountBadgeEl.title = `${docs} docs (${uniqueDocs} unique) · ${chunks} chunks · ${sizeStr}`;
+  statusVecEl.textContent = `Vec: ${uniqueDocs < docs ? `${uniqueDocs}/${docs}` : docs} · ${sizeStr}`;
   if (vecDbSizeEl) {
     vecDbSizeEl.textContent = `${sizeStr} · ${chunks} chunks`;
     vecDbSizeEl.title = st.stats.dbPath || '';
   }
+  if (vecStaleBannerEl) {
+    if (staleDocs > 0) {
+      vecStaleBannerEl.textContent = `${staleDocs} doc${staleDocs === 1 ? '' : 's'} use an older embedding model — click Re-index in Vector DB to upgrade.`;
+      vecStaleBannerEl.classList.remove('hidden');
+    } else {
+      vecStaleBannerEl.classList.add('hidden');
+      vecStaleBannerEl.textContent = '';
+    }
+  }
+  if (!state.vecIndexing && vecProgressEl) {
+    if (st.indexing) {
+      vecProgressEl.classList.remove('hidden');
+      vecProgressBarEl.classList.add('scanning');
+      const prog = st.indexingProgress;
+      if (prog && prog.total > 0) {
+        const pct = Math.min(100, Math.round(((prog.indexed + prog.skipped) / prog.total) * 100));
+        vecProgressBarEl.style.width = `${Math.max(12, pct)}%`;
+        vecProgressTextEl.textContent = `Indexing in background (${prog.phase}: ${prog.indexed + prog.skipped}/${prog.total})`;
+      } else {
+        vecProgressBarEl.style.width = '35%';
+        vecProgressTextEl.textContent = 'Indexing in background…';
+      }
+    } else if (vecProgressTextEl?.textContent.startsWith('Indexing in background')) {
+      vecProgressBarEl.classList.remove('scanning');
+      vecProgressEl.classList.add('hidden');
+    }
+  }
 
   const cfg = st.stats.config || {};
-  vecProviderEl.value = cfg.provider || 'fast_local_hash';
+  vecProviderEl.value = cfg.provider || 'onnx_multilingual';
   const exts = Array.isArray(cfg.indexedExtensions) && cfg.indexedExtensions.length > 0
     ? cfg.indexedExtensions
     : ['md'];
@@ -1818,6 +1844,17 @@ function renderVecStatus(st, { preserveEditor = false } = {}) {
       const excGlobInp = makeField('Exclude globs', rule.excludePatterns, 'draft*, Archive/**');
       const incGlobInp = makeField('Include globs (optional)', rule.includePatterns, 'notes/**');
 
+      const isoLabel = document.createElement('label');
+      isoLabel.className = 'vec-checkbox-row';
+      const isoCb = document.createElement('input');
+      isoCb.type = 'checkbox';
+      isoCb.checked = Boolean(rule.isolated);
+      isoCb.addEventListener('change', () => { state.vecRuleDirty = true; });
+      const isoSpan = document.createElement('span');
+      isoSpan.textContent = 'Isolate from unfiltered search (opt-in only)';
+      isoLabel.append(isoCb, isoSpan);
+      editorBox.appendChild(isoLabel);
+
       const actions = document.createElement('div');
       actions.className = 'vec-folder-editor-actions';
 
@@ -1832,6 +1869,7 @@ function renderVecStatus(st, { preserveEditor = false } = {}) {
           excludeExtensions: [],
           includePatterns: [],
           excludePatterns: [],
+          isolated: false,
         };
         try {
           const next = await invoke('vector_update_folder_rule', { rule: updated });
@@ -1855,6 +1893,7 @@ function renderVecStatus(st, { preserveEditor = false } = {}) {
           excludeExtensions: parseCsvList(excExtInp.value, { isExt: true }),
           excludePatterns: parseCsvList(excGlobInp.value),
           includePatterns: parseCsvList(incGlobInp.value),
+          isolated: Boolean(isoCb.checked),
         };
         try {
           const next = await invoke('vector_update_folder_rule', { rule: updated });
@@ -1981,7 +2020,8 @@ async function runVectorSearch() {
         <div class="vec-result-meta"></div>
         <div class="vec-result-snippet"></div>`;
       card.querySelector('.vec-result-title').textContent = h.title || h.fileName;
-      card.querySelector('.vec-result-meta').textContent = `${h.fileName} · ${h.heading} (L${h.startLine})`;
+      const dupTag = h.duplicateCount > 0 ? ` · +${h.duplicateCount} cop${h.duplicateCount === 1 ? 'y' : 'ies'}` : '';
+      card.querySelector('.vec-result-meta').textContent = `${h.fileName} · ${h.heading} (L${h.startLine})${dupTag}`;
       appendHighlightedText(card.querySelector('.vec-result-snippet'), h.snippet, q);
       card.addEventListener('click', () => openDocumentPath(h.path, { jumpToLine: h.startLine }));
       vecResultsEl.appendChild(card);
@@ -2559,6 +2599,13 @@ async function bootstrap() {
       vecProgressBarEl.classList.add('scanning');
       vecProgressBarEl.style.width = '35%';
       vecProgressTextEl.textContent = `Scanning… ${p.total} files found (${p.currentFile})`;
+      return;
+    }
+    if (p.phase === 'loading_model') {
+      vecProgressEl.classList.remove('hidden');
+      vecProgressBarEl.classList.add('scanning');
+      vecProgressBarEl.style.width = '45%';
+      vecProgressTextEl.textContent = 'Downloading / loading Multilingual E5 ONNX model…';
       return;
     }
     if (p.phase === 'cancelled') {
