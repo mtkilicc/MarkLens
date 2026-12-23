@@ -497,7 +497,14 @@ function createMarkdownRenderer() {
       if (tok.type === 'heading_open') {
         const level = Number(tok.tag.slice(1));
         const inlineTok = tokens[i + 1];
-        const text = inlineTok ? inlineTok.content : '';
+        const plainText = inlineTok?.children?.length
+          ? inlineTok.children
+              .filter((c) => c.type === 'text' || c.type === 'code_inline')
+              .map((c) => c.content)
+              .join('')
+              .trim()
+          : '';
+        const text = plainText || (inlineTok ? inlineTok.content : '');
         const base = slugify(text);
         const count = slugCounts.get(base) || 0;
         slugCounts.set(base, count + 1);

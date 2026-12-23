@@ -209,3 +209,31 @@ test('sanitizeMermaidSvg keeps foreignObject labels and style while stripping XS
   assert.doesNotMatch(clean, /<script/i);
   assert.doesNotMatch(clean, /onerror/i);
 });
+
+test('Headings extract clean text, unique slugs, Unicode IDs, and frontmatter line offsets', () => {
+  const input = `---
+title: TOC Test
+updated: 2026-12-23
+---
+# Main Title
+
+## **Bold** \`code\`
+
+## Section
+
+## Section
+
+## Güvenlik Bulguları
+`;
+  const out = render(input);
+  assert.equal(out.bodyStartLine, 4);
+  assert.equal(out.headings.length, 5);
+  assert.equal(out.headings[0].text, 'Main Title');
+  assert.equal(out.headings[0].line, 4);
+  assert.match(out.html, /<h1[^>]*id="main-title"[^>]*data-line="4"|<h1[^>]*data-line="4"[^>]*id="main-title"/);
+  assert.equal(out.headings[1].text, 'Bold code');
+  assert.equal(out.headings[2].id, 'section');
+  assert.equal(out.headings[3].id, 'section-1');
+  assert.ok(out.headings[4].id.includes('güvenlik') && out.headings[4].id.includes('bulguları'), `Unexpected slug: ${out.headings[4].id}`);
+  assert.match(out.html, new RegExp(`id="${out.headings[4].id}"`));
+});

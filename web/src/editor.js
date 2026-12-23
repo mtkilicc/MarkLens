@@ -184,11 +184,32 @@ export function createEditor(parent, { onChange, onScroll, theme = 'light' }) {
       const frac = block.height > 0 ? Math.min(1, Math.max(0, (scrollTop - block.top) / block.height)) : 0;
       return lineIdx + frac;
     },
-    scrollToLine(zeroBasedLine) {
+    scrollToLine(zeroBasedLine, { select = false } = {}) {
       const lineNum = Math.max(1, Math.min(view.state.doc.lines, Math.round(zeroBasedLine) + 1));
       const line = view.state.doc.line(lineNum);
-      const block = view.lineBlockAt(line.from);
-      view.scrollDOM.scrollTop = Math.max(0, block.top - 12);
+      const spec = {
+        effects: EditorView.scrollIntoView(line.from, { y: 'start', yMargin: 16 }),
+      };
+      if (select) {
+        spec.selection = { anchor: line.from };
+      }
+      view.dispatch(spec);
+      // Settle once after CodeMirror measures wrapped lines in the new viewport
+      requestAnimationFrame(() => {
+        if (!view.dom.isConnected) return;
+        const scroller = view.scrollDOM;
+        if (scroller.clientHeight <= 0) return;
+        const freshLine = view.state.doc.line(Math.min(lineNum, view.state.doc.lines));
+        const block = view.lineBlockAt(freshLine.from);
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const desired = Math.max(0, Math.min(maxScroll, block.top - 16));
+        if (Math.abs(scroller.scrollTop - desired) > 4) {
+          scroller.scrollTop = desired;
+        }
+      });
+    },
+    getActiveLine() {
+      return view.state.doc.lineAt(view.state.selection.main.head).number - 1;
     },
     scrollToLineFloat(zeroBasedLineFloat) {
       const el = view.scrollDOM;

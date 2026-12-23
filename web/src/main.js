@@ -185,6 +185,7 @@ const editor = createEditor(paneEdit, {
     scheduleRender(text);
   },
   onScroll() {
+    scheduleTocActiveSync();
     if (!state.scrollSync || state.mode !== 'split') return;
     syncViewToEditor();
   },
@@ -240,8 +241,7 @@ async function openDocumentPath(path, { pushHistory = true, jumpToLine = null } 
 
     if (jumpToLine && jumpToLine > 0) {
       setTimeout(() => {
-        editor.scrollToLine(jumpToLine - 1);
-        syncViewToEditor();
+        jumpToHeading({ line: jumpToLine - 1 });
       }, 80);
     }
 
@@ -654,6 +654,7 @@ function syncEditorToView() {
 }
 
 paneView.addEventListener('scroll', () => {
+  scheduleTocActiveSync();
   if (!state.scrollSync || state.mode !== 'split') return;
   syncEditorToView();
 });
@@ -719,8 +720,9 @@ previewEl.addEventListener('click', async (e) => {
     if (!href) return;
     if (href.startsWith('#')) {
       e.preventDefault();
-      const el = document.getElementById(decodeURIComponent(href.slice(1)));
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      let targetId = href.slice(1);
+      try { targetId = decodeURIComponent(targetId); } catch {}
+      jumpToHeading({ id: targetId });
       return;
     }
     e.preventDefault();
@@ -832,6 +834,131 @@ function expandAncestorsForFile(filePath, rootPath) {
   }
 }
 
+function findPreviewHeading(id, line) {
+  if (id) {
+    const hs = previewEl.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]');
+    for (const el of hs) {
+      if (el.id === id) return el;
+    }
+  }
+  if (Number.isFinite(line)) {
+    const ln = Math.round(line);
+    return previewEl.querySelector(
+      `h1[data-line="${ln}"], h2[data-line="${ln}"], h3[data-line="${ln}"], h4[data-line="${ln}"], h5[data-line="${ln}"], h6[data-line="${ln}"], [data-line="${ln}"]`
+    );
+  }
+  return null;
+}
+
+function setActiveTocHeading(id) {
+  if (!sidebarTocEl) return;
+  let activeEl = null;
+  sidebarTocEl.querySelectorAll('.toc-item').forEach((item) => {
+    const match = Boolean(id) && item.getAttribute('data-heading-id') === id;
+    item.classList.toggle('active', match);
+    if (match) activeEl = item;
+  });
+  if (activeEl && sidebarTocEl.clientHeight > 0) {
+    const top = activeEl.offsetTop;
+    const bottom = top + activeEl.offsetHeight;
+    const viewTop = sidebarTocEl.scrollTop;
+    const viewBottom = viewTop + sidebarTocEl.clientHeight;
+    if (top < viewTop) {
+      sidebarTocEl.scrollTop = Math.max(0, top - 8);
+    } else if (bottom > viewBottom) {
+      sidebarTocEl.scrollTop = bottom - sidebarTocEl.clientHeight + 8;
+    }
+  }
+}
+
+let tocSyncRaf = null;
+function scheduleTocActiveSync() {
+  if (tocSyncRaf != null) return;
+  tocSyncRaf = requestAnimationFrame(() => {
+    tocSyncRaf = null;
+    if (!state.headings || state.headings.length === 0) return;
+    if (performance.now() < state.suppressViewScrollUntil) return;
+
+    let active = state.headings[0];
+    if (state.mode === 'view' || state.scrollOwner === 'view') {
+      const paneRect = paneView.getBoundingClientRect();
+      const hs = previewEl.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]');
+      for (const el of hs) {
+        if (el.getBoundingClientRect().top - paneRect.top <= 48) {
+          const match = state.headings.find((h) => h.id === el.id);
+          if (match) active = match;
+        }
+      }
+    } else {
+      const topLine = Math.floor(editor.getTopVisibleLineFloat()) + 1;
+      for (const h of state.headings) {
+        if (h.line <= topLine) active = h;
+        else break;
+      }
+    }
+    if (active?.id) setActiveTocHeading(active.id);
+  });
+}
+
+function jumpToHeading({ id = '', line = null } = {}) {
+  let resolvedId = id || '';
+  let resolvedLine = Number.isFinite(line) ? line : null;
+
+  if (resolvedId && resolvedLine == null) {
+    const h = state.headings.find((item) => item.id === resolvedId);
+    if (h) resolvedLine = h.line;
+  }
+  const el = findPreviewHeading(resolvedId, resolvedLine);
+  if (resolvedLine == null && el) {
+    const attrLine = Number(el.getAttribute('data-line'));
+    if (Number.isFinite(attrLine)) resolvedLine = attrLine;
+  }
+  if (!resolvedId && Number.isFinite(resolvedLine)) {
+    const h = state.headings.find((item) => item.line === Math.round(resolvedLine));
+    if (h) resolvedId = h.id;
+  }
+
+  // Clear scroll ownership and suppress bidirectional echo during programmatic jump
+  state.scrollOwner = null;
+  clearTimeout(state.scrollOwnerTimer);
+  const until = performance.now() + 400;
+  state.suppressEditScrollUntil = until;
+  state.suppressViewScrollUntil = until;
+
+  // Scroll preview pane deterministically (no smooth-scroll race or outer container shift)
+  if (state.mode !== 'edit') {
+    const maxView = Math.max(0, paneView.scrollHeight - paneView.clientHeight);
+    if (el) {
+      const paneRect = paneView.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const targetTop = Math.max(0, Math.min(maxView, elRect.top - paneRect.top + paneView.scrollTop - 16));
+      paneView.scrollTop = targetTop;
+    } else if (Number.isFinite(resolvedLine)) {
+      const anchors = getViewLineAnchors();
+      let targetTop = anchors[anchors.length - 1].top;
+      for (let i = 0; i < anchors.length - 1; i++) {
+        const a = anchors[i];
+        const b = anchors[i + 1];
+        if (resolvedLine >= a.line && resolvedLine <= b.line) {
+          const span = Math.max(0.0001, b.line - a.line);
+          targetTop = a.top + ((resolvedLine - a.line) / span) * (b.top - a.top);
+          break;
+        }
+      }
+      paneView.scrollTop = Math.max(0, Math.min(maxView, targetTop));
+    }
+  }
+
+  // Scroll editor using CodeMirror's scrollIntoView effect + post-measure settle
+  if (Number.isFinite(resolvedLine)) {
+    editor.scrollToLine(resolvedLine, { select: true });
+  }
+
+  if (resolvedId) {
+    setActiveTocHeading(resolvedId);
+  }
+}
+
 function renderTOC(headings) {
   if (!headings || headings.length === 0) {
     sidebarTocEl.innerHTML = '<div class="vec-empty">No headings</div>';
@@ -842,13 +969,15 @@ function renderTOC(headings) {
     const a = document.createElement('a');
     a.className = `toc-item toc-level-${Math.min(6, h.level)}`;
     a.textContent = h.text;
+    a.setAttribute('data-heading-id', h.id);
+    a.setAttribute('data-heading-line', String(h.line));
     a.addEventListener('click', (e) => {
       e.preventDefault();
-      document.getElementById(h.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      editor.scrollToLine(h.line);
+      jumpToHeading({ id: h.id, line: h.line });
     });
     sidebarTocEl.appendChild(a);
   }
+  scheduleTocActiveSync();
 }
 
 function isRootPath(p) {
@@ -2026,12 +2155,26 @@ document.getElementById('btn-related-refresh').addEventListener('click', refresh
 // ---------- Mode, A4, Sidebar, Divider ----------
 function setMode(mode) {
   if (!['edit', 'split', 'view'].includes(mode)) return;
+  const prevMode = state.mode;
   state.mode = mode;
   appEl.classList.remove('mode-edit', 'mode-split', 'mode-view');
   appEl.classList.add(`mode-${mode}`);
   document.querySelectorAll('.segmented button').forEach((b) => {
     b.classList.toggle('active', b.getAttribute('data-mode') === mode);
   });
+  if (mode === 'split' && prevMode !== 'split' && state.scrollSync) {
+    requestAnimationFrame(() => {
+      if (state.mode !== 'split') return;
+      state.scrollOwner = prevMode === 'view' ? 'view' : 'edit';
+      state.suppressEditScrollUntil = 0;
+      state.suppressViewScrollUntil = 0;
+      if (prevMode === 'view') syncEditorToView();
+      else syncViewToEditor();
+      scheduleTocActiveSync();
+    });
+  } else {
+    scheduleTocActiveSync();
+  }
 }
 
 function toggleA4() {
