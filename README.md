@@ -130,6 +130,7 @@ marklens mcp
 - **Show More (browser, simulated backend):** Passed with 0 console errors — paging to the end, retry after an error, a new query while a page loads, and keeping the opened depth when results refresh.
 - **Interactive Click & Keyboard E2E (Headless Chrome DevTools Protocol, last run on `v0.3.0`):** Passed with **0 console errors / 0 exceptions** — 1-click Dark/Light theme toggle (`Alt+Click` System), direct `Cmd/Ctrl` keyboard shortcuts (`1/2/3`, `Shift+P`, `Shift+L`, `Shift+T`, `B`, `Shift+K`, `F`), pinned lazy Files explorer (drill-in, breadcrumbs, bounded expand/collapse, inline filter, `◎` locate), unified TOC & `#anchor` jump, Search sidebar (`Hybrid` / `Exact` / `Semantic`, scope dropdown, isolated & stale-model UI, debounced `<mark>` highlights, live progress + `Stop`), theme-styled Dark CodeMirror Find bar, interactive task checkboxes, Mermaid lightbox, A4 white-paper preview, and Dark UI → Light A4 PDF export.
 - **macOS arm64 Bundle:** Built release `MarkLens.app` (`38M`, `com.marklens.desktop`, stripped symbols + remapped build paths, duplicate `marklens-cli` removed on macOS), ad-hoc signed (`codesign --verify --deep --strict: OK`), `plutil -lint: OK`, `strings` audit clean of personal/client paths, live launch smoke test passed.
+- **GitHub Actions Release Workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the macOS, Windows, and Linux (x86_64) packages in one run.
 - **Linux Packages (clean Ubuntu 24.04 containers, x86_64 and arm64):** The `.deb` installs with its dependencies, indexes with the live ONNX model, answers Exact and Semantic searches, lists the MCP tools, and opens a document in a window (Xvfb). The `.AppImage` starts and keeps its window open; on x86_64 its content was tested under emulation. Built by the release workflow (x86_64) and by [`scripts/build-linux-docker.sh`](scripts/build-linux-docker.sh)'s Dockerfile (arm64).
 
 ### Not Yet Tested / Experimental
@@ -138,7 +139,6 @@ marklens mcp
 - **Local HTTP Embedding Endpoint (oMLX / Ollama):** `/v1/embeddings` client is implemented, but has **not** been tested against a live local inference server yet.
 - **macOS Tier-2 `marklens-pdf` Helper:** Compiled and embedded into `MarkLens.app`, but **not** tested on a Mac without Chrome/Edge/Chromium installed.
 - **Apple Developer Notarization & Clean-System Default Association:** macOS builds are **ad-hoc signed** (not notarized); Finder/`duti` default `.md` registration has **not** been tested on a fresh machine.
-- **GitHub Actions Release Workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) has built all three systems, but **not** yet in one complete run.
 
 ## Build from Source
 
