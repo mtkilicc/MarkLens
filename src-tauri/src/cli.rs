@@ -1,4 +1,5 @@
 use crate::mcp;
+use crate::prompts;
 use crate::vectordb::embedder::{EmbedderProvider, FolderRule};
 use crate::vectordb::store::{SearchFilter, SearchMode};
 use crate::vectordb::{default_app_data_dir, open_in_desktop_app, VectorEngine, VectorProgressEvent};
@@ -22,6 +23,7 @@ const SUBCOMMANDS: &[&str] = &[
     "config",
     "open",
     "mcp-config",
+    "prompt",
 ];
 
 pub fn build_mcp_client_config(data_dir: Option<&Path>) -> Value {
@@ -173,6 +175,8 @@ COMMANDS:
   mcp                                    Run stdio JSON-RPC 2.0 MCP server (12 tools)
   mcp-config [--client generic|claude|cursor|codex]
                                          Print ready-to-paste MCP client config
+  prompt [FOLDER] [--mode ask|auto|plan] [--folders A,B|keep]
+                                         Print a prompt for your AI client: put FOLDER in order and write its notes
   status [--json]                        Show Vector DB stats, rules & collections
   index <PATH> [OPTIONS]                 Index a folder or single file
     --collection <NAME>                  Assign a logical collection name
@@ -308,6 +312,21 @@ async fn run_subcommand(
                 println!("{}", cfg["mcpJson"].as_str().unwrap_or("{}"));
             }
         }
+        return Ok(());
+    }
+
+    if cmd == "prompt" {
+        // The AI client may run in another folder, so print an absolute path.
+        let path = positional(args).into_iter().next().map(|p| match std::fs::canonicalize(&p) {
+            Ok(abs) => abs.to_string_lossy().to_string(),
+            Err(_) => p,
+        });
+        let prompt_args = json!({
+            "path": path,
+            "mode": flag_val(args, "--mode"),
+            "folders": flag_val(args, "--folders"),
+        });
+        println!("{}", prompts::render("organize_workspace", &prompt_args)?.1);
         return Ok(());
     }
 
@@ -750,6 +769,7 @@ fn positional(args: &[String]) -> Vec<String> {
         "--include-glob",
         "--exclude-glob",
         "--folder",
+        "--folders",
         "--tag",
         "--ext",
         "--mode",

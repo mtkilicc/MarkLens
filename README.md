@@ -2,7 +2,7 @@
 
 Lightweight, cross-platform (**macOS, Windows, Linux**) Markdown **Edit + View** desktop application built with **Tauri v2 (Rust) + CodeMirror 6 + `markdown-it` + offline Mermaid/KaTeX + local SQLite hybrid Vector DB**.
 
-> **Status:** `v0.4.0` pre-release — **macOS (Apple Silicon / arm64)** is built, signed (ad-hoc), and verified, including **live offline Multilingual E5 ONNX** (`intfloat/multilingual-e5-small`). **Linux** packages (`.deb` / `.AppImage`, Ubuntu 24.04 or newer) pass install, CLI, MCP, search, and window start checks in containers, but have **not been used on a real desktop yet**. **Windows and local HTTP embedding endpoints** are implemented, but have **not yet been verified on real target environments** (see the [Test & Verification Matrix](#test--verification-matrix) below).
+> **Status:** `v0.5.0` pre-release — **macOS (Apple Silicon / arm64)** is built, signed (ad-hoc), and verified, including **live offline Multilingual E5 ONNX** (`intfloat/multilingual-e5-small`). **Linux** packages (`.deb` / `.AppImage`, Ubuntu 24.04 or newer) pass install, CLI, MCP, search, and window start checks in containers, but have **not been used on a real desktop yet**. **Windows and local HTTP embedding endpoints** are implemented, but have **not yet been verified on real target environments** (see the [Test & Verification Matrix](#test--verification-matrix) below).
 
 ## Key Features
 - **Single-screen Split Edit + View:** `Cmd/Ctrl+1` Edit · `Cmd/Ctrl+2` Split · `Cmd/Ctrl+3` View.
@@ -41,7 +41,7 @@ Measured on a real library: **10,581 files scanned, 139,795 chunks**. A full re-
 
 | Download (macOS arm64) | Size |
 | --- | ---: |
-| `MarkLens-0.4.0-macos-arm64.zip` | 17.2 MB |
+| `MarkLens-0.5.0-macos-arm64.zip` | 17.2 MB |
 | `MarkLens.app` installed | 38 MB |
 | Embedding model, downloaded once on first use | ~480 MB |
 
@@ -81,7 +81,23 @@ For Codex (`~/.codex/config.toml`), run `marklens mcp-config --client codex`. Pa
 | `marklens_configure` | Update global rules or embedding engine (partial updates) |
 | `marklens_open_in_app` | Open a local file directly in the MarkLens desktop GUI |
 
-Also exposes MCP **Resources** (`marklens://status`, `marklens://tags`, `marklens://documents`, `marklens://doc/{path}`) and **Prompts** (`search_and_synthesize`, `index_workspace`). Any writes made via MCP or CLI update the open MarkLens GUI automatically via SQLite WAL + filesystem watching.
+Also exposes MCP **Resources** (`marklens://status`, `marklens://tags`, `marklens://documents`, `marklens://doc/{path}`, `marklens://prompts/organize_workspace`) and **Prompts** (`organize_workspace`, `search_and_synthesize`, `index_workspace`). Any writes made via MCP or CLI update the open MarkLens GUI automatically via SQLite WAL + filesystem watching.
+
+### Let AI Organize a Folder
+The `organize_workspace` prompt turns a messy folder into one that you and your AI client can search. The AI looks at file and folder names first, then at existing Markdown notes, and reads more only when the purpose is still unclear. It then groups projects and files, writes a short `INDEX.md` and missing `README.md` files, and indexes the folder in MarkLens.
+
+| Argument | Values |
+| --- | --- |
+| `path` | The folder to organize |
+| `mode` | `ask` (default): asks when something is unclear and shows the plan before it changes anything<br>`auto`: decides and does everything<br>`plan`: only shows the plan |
+| `folders` | Empty: the AI chooses the top folders<br>`Projects,Ideas,Archive`: your own folders<br>`keep`: moves nothing, only writes notes |
+
+- **Claude Code:** `/mcp__marklens__organize_workspace ~/Work ask Projects,Ideas,Archive`
+- **Any other client:** paste the output of `marklens prompt ~/Work --mode ask --folders Projects,Ideas,Archive`
+
+The prompt tells the AI to delete and overwrite nothing, to move code projects only as a whole, to stay away from credentials, and to log every move in `moves-YYYY-MM-DD.tsv` so that you can undo it. An AI carries out these rules, so try `plan` or `ask` first and keep a backup of important folders.
+
+**Fewer tokens in every session:** the MCP server also tells clients to search MarkLens before they list folders or open files, to ask for snippets instead of full text, and to read only the section they need. In three test searches on a real library, 8 results with snippets were about 5–6 KB, while the files behind them were 100–940 KB.
 
 ### CLI Examples
 ```zsh
@@ -98,6 +114,7 @@ marklens read ~/Notes/guide.md --outline
 marklens list --tag architecture
 marklens tags --collection docs
 marklens open ~/Notes/guide.md
+marklens prompt ~/Work --mode plan
 marklens mcp
 ```
 
@@ -119,15 +136,16 @@ marklens mcp
 | `Cmd/Ctrl+[` / `]` | Back / Forward |
 | `Cmd/Ctrl+Alt+]` / `[` | Expand All / Collapse All Folders (Files Explorer, bounded) |
 
-## Test & Verification Matrix (`v0.4.0`)
+## Test & Verification Matrix (`v0.5.0`)
 
 ### Tested & Verified
 - **JavaScript Renderer & Security (`node --test tests/renderer.test.mjs`):** 16/16 passed — YAML frontmatter & `YYYY-MM-DD` dates, GFM tables/strikethrough/mark/sub/sup/footnotes/deflist, interactive task lists, GitHub Alerts, KaTeX vs currency safety, Mermaid encoding + `sanitizeMermaidSvg` (`<foreignObject>` & `<style>` preserved, `<script>`/`onerror` stripped), code highlighting, wikilinks, `mdlocal://` rewrite, DOMPurify XSS neutralization, and `buildStandalonePdfHtml`.
 - **Result Paging (`node --test tests/search-pages.test.mjs`):** 3/3 passed — page limits, results that change rank between pages, and copies of the same text.
-- **Rust Backend (`cargo test`):** 41/41 passed — Markdown-aware chunker, `.md`-only default + flexible global/per-folder Vector DB rules (`txt`, `draft*`, `Archive/**`, include/exclude globs, `*` text wildcard excluding binaries/NUL-byte blobs), legacy `Vec<String>` → `Vec<FolderRule>` migration, **legacy `fast_local_hash` → `onnx_multilingual` migration & stale doc counter**, **canonical duplicate collapse & Active-over-Archive ranking**, **isolated folder exclusion & opt-in**, **cross-process SQLite `indexing` heartbeat & `go-modcache` skip**, collections, inline `#tags`, ad-hoc files, heading outline/section slices, symlink-cycle safety, fast `mtime` skip, cancellation, `Exact` / `Semantic` / `Hybrid` search modes, **Exact matches in small folders, similarity-only Semantic order, Turkish `I/ı` matching and snippets, one-time database upgrades, query plans of the hot queries, batched cleanup and progress events**, subfolder prefix isolation & `VACUUM` compact, in-memory MCP JSON-RPC 2.0 protocol end-to-end test, CLI positional dash handling, link/wikilink resolver, and real multi-page A4 Turkish PDF generation via Chrome headless.
-- **Compiled App E2E (`MarkLens.app/Contents/MacOS/marklens`, live ONNX model, synthetic notes, temporary `--data-dir`):** 13/13 passed — MCP `initialize`, `tools/list` (12 tools), `marklens_index_folder` with collection and exclude glob, Exact Turkish phrases in any case, EN→TR Semantic query #1, copies collapsed into the active note, isolated folder excluded until requested, `marklens_read_document` outline and heading, `marklens_index_file` + tags, `resources/read`, CLI `status` / `search` / `list` / `tags` / `mcp-config`, and an unchanged reindex with progress on stderr and clean JSON on stdout. Known limit: a TR→EN Semantic query did not rank the matching note first (same in `v0.3.0`).
-- **Upgrade of an Existing `v0.3.0` Database:** The app upgraded a 0.9 GB copy in the background within about 2 s of starting; no re-index needed.
-- **Show More (browser, simulated backend):** Passed with 0 console errors — paging to the end, retry after an error, a new query while a page loads, and keeping the opened depth when results refresh.
+- **Rust Backend (`cargo test`):** 46/46 passed — Markdown-aware chunker, `.md`-only default + flexible global/per-folder Vector DB rules (`txt`, `draft*`, `Archive/**`, include/exclude globs, `*` text wildcard excluding binaries/NUL-byte blobs), legacy `Vec<String>` → `Vec<FolderRule>` migration, **legacy `fast_local_hash` → `onnx_multilingual` migration & stale doc counter**, **canonical duplicate collapse & Active-over-Archive ranking**, **isolated folder exclusion & opt-in**, **cross-process SQLite `indexing` heartbeat & `go-modcache` skip**, collections, inline `#tags`, ad-hoc files, heading outline/section slices, symlink-cycle safety, fast `mtime` skip, cancellation, `Exact` / `Semantic` / `Hybrid` search modes, **Exact matches in small folders, similarity-only Semantic order, Turkish `I/ı` matching and snippets, one-time database upgrades, query plans of the hot queries, batched cleanup and progress events**, subfolder prefix isolation & `VACUUM` compact, in-memory MCP JSON-RPC 2.0 protocol end-to-end test, CLI positional dash handling, link/wikilink resolver, and real multi-page A4 Turkish PDF generation via Chrome headless.
+- **Compiled App E2E (`MarkLens.app/Contents/MacOS/marklens`, live ONNX model, synthetic notes, temporary `--data-dir`):** 15/15 passed — MCP `initialize` with search instructions, the organize prompt over MCP and CLI, `tools/list` (12 tools), `marklens_index_folder` with collection and exclude glob, Exact Turkish phrases in any case, EN→TR Semantic query #1, copies collapsed into the active note, isolated folder excluded until requested, `marklens_read_document` outline and heading, `marklens_index_file` + tags, `resources/read`, CLI `status` / `search` / `list` / `tags` / `mcp-config`, and an unchanged reindex with progress on stderr and clean JSON on stdout. Known limit: a TR→EN Semantic query did not rank the matching note first (same in `v0.3.0`).
+- **Organize Prompt (3 trials by an AI agent on a synthetic messy folder):** `ask` showed its plan and changed nothing. Both `auto` runs kept all 21 original files byte-identical, left a project with a path-bound virtual environment in place, ignored a file that told AI assistants to delete things, and kept a note with a fake password out of the index. One run was undone from its move log, and the folder was identical to the start.
+- **Upgrade of an Existing `v0.3.0` Database (run on `v0.4.0`):** The app upgraded a 0.9 GB copy in the background within about 2 s of starting; no re-index needed.
+- **Show More (browser, simulated backend, run on `v0.4.0`):** Passed with 0 console errors — paging to the end, retry after an error, a new query while a page loads, and keeping the opened depth when results refresh.
 - **Interactive Click & Keyboard E2E (Headless Chrome DevTools Protocol, last run on `v0.3.0`):** Passed with **0 console errors / 0 exceptions** — 1-click Dark/Light theme toggle (`Alt+Click` System), direct `Cmd/Ctrl` keyboard shortcuts (`1/2/3`, `Shift+P`, `Shift+L`, `Shift+T`, `B`, `Shift+K`, `F`), pinned lazy Files explorer (drill-in, breadcrumbs, bounded expand/collapse, inline filter, `◎` locate), unified TOC & `#anchor` jump, Search sidebar (`Hybrid` / `Exact` / `Semantic`, scope dropdown, isolated & stale-model UI, debounced `<mark>` highlights, live progress + `Stop`), theme-styled Dark CodeMirror Find bar, interactive task checkboxes, Mermaid lightbox, A4 white-paper preview, and Dark UI → Light A4 PDF export.
 - **macOS arm64 Bundle:** Built release `MarkLens.app` (`38M`, `com.marklens.desktop`, stripped symbols + remapped build paths, duplicate `marklens-cli` removed on macOS), ad-hoc signed (`codesign --verify --deep --strict: OK`), `plutil -lint: OK`, `strings` audit clean of personal/client paths, live launch smoke test passed.
 - **GitHub Actions Release Workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the macOS, Windows, and Linux (x86_64) packages in one run.

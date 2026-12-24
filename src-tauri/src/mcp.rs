@@ -1,3 +1,4 @@
+use crate::prompts;
 use crate::vectordb::embedder::{EmbedderProvider, FolderRule};
 use crate::vectordb::store::{SearchFilter, SearchMode};
 use crate::vectordb::{open_in_desktop_app, VectorEngine};
@@ -88,7 +89,8 @@ pub async fn handle_rpc_request(engine: &VectorEngine, req: Value) -> Option<Val
                     "serverInfo": {
                         "name": "marklens",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": prompts::SERVER_INSTRUCTIONS
                 }),
             ))
         }
@@ -139,6 +141,12 @@ pub async fn handle_rpc_request(engine: &VectorEngine, req: Value) -> Option<Val
                         "name": "Indexed Documents",
                         "description": "Recent indexed documents with titles, tags, and chunk counts.",
                         "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "marklens://prompts/organize_workspace",
+                        "name": "How to Organize a Folder",
+                        "description": "Steps to put a folder in order and write the notes that make it easy to search. Read this when the user asks for that.",
+                        "mimeType": "text/markdown"
                     }
                 ]
             }),
@@ -168,76 +176,19 @@ pub async fn handle_rpc_request(engine: &VectorEngine, req: Value) -> Option<Val
                 Err((code, msg)) => Some(err_response(id, code, msg)),
             }
         }
-        "prompts/list" => Some(ok_response(
-            id,
-            json!({
-                "prompts": [
-                    {
-                        "name": "search_and_synthesize",
-                        "description": "Search MarkLens Vector DB and synthesize an answer with file & line citations.",
-                        "arguments": [
-                            { "name": "topic", "description": "Topic or question to research", "required": true },
-                            { "name": "collection", "description": "Optional collection name to scope search", "required": false }
-                        ]
-                    },
-                    {
-                        "name": "index_workspace",
-                        "description": "Index a folder into MarkLens Vector DB with clean extension and glob rules.",
-                        "arguments": [
-                            { "name": "path", "description": "Absolute folder path to index", "required": true }
-                        ]
-                    }
-                ]
-            }),
-        )),
+        "prompts/list" => Some(ok_response(id, json!({ "prompts": prompts::definitions() }))),
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match name {
-                "search_and_synthesize" => {
-                    let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
-                    let collection = args
-                        .get("collection")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty());
-                    let scope_note = collection
-                        .map(|c| format!(" inside collection \"{c}\""))
-                        .unwrap_or_default();
-                    Some(ok_response(
-                        id,
-                        json!({
-                            "description": "Search and synthesize notes from MarkLens",
-                            "messages": [{
-                                "role": "user",
-                                "content": {
-                                    "type": "text",
-                                    "text": format!(
-                                        "Use `marklens_search` to look up \"{topic}\"{scope_note}. Read relevant sections with `marklens_read_document` if needed, then produce a concise grounded summary citing exact file paths and line ranges."
-                                    )
-                                }
-                            }]
-                        }),
-                    ))
-                }
-                "index_workspace" => {
-                    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-                    Some(ok_response(
-                        id,
-                        json!({
-                            "description": "Index a local folder into MarkLens Vector DB",
-                            "messages": [{
-                                "role": "user",
-                                "content": {
-                                    "type": "text",
-                                    "text": format!(
-                                        "Call `marklens_index_folder` on \"{path}\". Keep defaults (`.md` only unless asked otherwise), report how many documents and chunks were indexed, and list the top tags with `marklens_list_tags`."
-                                    )
-                                }
-                            }]
-                        }),
-                    ))
-                }
-                _ => Some(err_response(id, -32602, format!("Unknown prompt: {name}"))),
+            match prompts::render(name, &args) {
+                Ok((description, text)) => Some(ok_response(
+                    id,
+                    json!({
+                        "description": description,
+                        "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+                    }),
+                )),
+                Err(msg) => Some(err_response(id, -32602, msg)),
             }
         }
         _ => Some(err_response(id, -32601, format!("Method not found: {method}"))),
@@ -271,6 +222,10 @@ fn read_resource(engine: &VectorEngine, uri: &str) -> Result<(&'static str, Stri
                 .list_documents(SearchFilter::default(), None, 200, 0)
                 .map_err(|e| (-32603, e))?;
             Ok(("application/json", serde_json::to_string_pretty(&docs).unwrap_or_default()))
+        }
+        "marklens://prompts/organize_workspace" => {
+            let (_, text) = prompts::render("organize_workspace", &json!({})).map_err(|e| (-32603, e))?;
+            Ok(("text/markdown", text))
         }
         other if other.starts_with("marklens://doc/") => {
             let raw = &other["marklens://doc/".len()..];
@@ -553,7 +508,7 @@ fn opt_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
     })
 }
 
-fn tool_definitions() -> Value {
+pub(crate) fn tool_definitions() -> Value {
     json!([
         {
             "name": "marklens_status",
@@ -752,6 +707,7 @@ mod tests {
         .unwrap();
         assert_eq!(init_res["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init_res["result"]["serverInfo"]["name"], "marklens");
+        assert!(init_res["result"]["instructions"].as_str().unwrap().contains("marklens_search"));
 
         // notification returns None
         assert!(
@@ -874,6 +830,33 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("handbook"));
+
+        // prompts/list, prompts/get, and the same text as a resource
+        let rpc = |method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": 70, "method": method, "params": params });
+        let prompts = handle_rpc_request(&engine, rpc("prompts/list", json!({}))).await.unwrap();
+        assert_eq!(prompts["result"]["prompts"][0]["name"], "organize_workspace");
+        let got = handle_rpc_request(
+            &engine,
+            rpc("prompts/get", json!({ "name": "organize_workspace", "arguments": { "path": "/w", "mode": "auto" } })),
+        )
+        .await
+        .unwrap();
+        let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("Folder: `/w`\nMode: `auto`"));
+        let bad_mode = handle_rpc_request(
+            &engine,
+            rpc("prompts/get", json!({ "name": "organize_workspace", "arguments": { "mode": "x" } })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_mode["error"]["code"], -32602);
+        let guide = handle_rpc_request(
+            &engine,
+            rpc("resources/read", json!({ "uri": "marklens://prompts/organize_workspace" })),
+        )
+        .await
+        .unwrap();
+        assert!(guide["result"]["contents"][0]["text"].as_str().unwrap().contains("## Step 1"));
 
         // 8. Security & validation checks: non-object JSON-RPC, unindexed read_document, invalid search mode
         let bad_rpc = handle_rpc_request(&engine, json!(42)).await.unwrap();

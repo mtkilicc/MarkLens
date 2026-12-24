@@ -4,6 +4,7 @@ pub mod commands;
 pub mod mcp;
 pub mod navigator;
 pub mod pdf;
+pub mod prompts;
 pub mod vectordb;
 pub mod watcher;
 
