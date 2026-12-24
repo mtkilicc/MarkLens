@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 312" width="800" height="312" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title id="t">MarkLens v0.3.0 and v0.4.0 compared</title>
+<desc id="d">Re-embedding speed: 11 before, 61 now; Peak memory while indexing: 24.5 GB before, 1.4 GB now; Hybrid search in a subfolder: 944 ms before, 258 ms now; Semantic search, Turkish headings: 47% before, 70% now.</desc>
+<rect x="0.5" y="0.5" width="799" height="311" rx="10" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="36" font-size="16" font-weight="600" fill="#efefef">139,795 chunks from 10,566 Markdown files</text>
+<rect x="596" y="25" width="12" height="12" rx="3" fill="#6e7681"/><text x="614" y="36" font-size="13" fill="#9198a1">v0.3.0</text>
+<rect x="686" y="25" width="12" height="12" rx="3" fill="#338ced"/><text x="704" y="36" font-size="13" fill="#9198a1">v0.4.0</text>
+<text x="24" y="78" font-size="14" font-weight="600" fill="#efefef">Re-embedding speed</text>
+<text x="24" y="96" font-size="12" fill="#9198a1">chunks per second, higher is better</text>
+<path d="M24 112h42.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-42.8z" fill="#6e7681"/>
+<text x="78.8" y="125.5" font-size="13" font-weight="400" fill="#efefef">11</text>
+<path d="M24 136h254.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-254.0z" fill="#338ced"/>
+<text x="290.0" y="149.5" font-size="13" font-weight="600" fill="#efefef">61</text>
+<path d="M23.5 107v52" stroke="#3d444d"/>
+<text x="408" y="78" font-size="14" font-weight="600" fill="#efefef">Peak memory while indexing</text>
+<text x="408" y="96" font-size="12" fill="#9198a1">GB, lower is better</text>
+<path d="M408 112h254.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-254.0z" fill="#6e7681"/>
+<text x="674.0" y="125.5" font-size="13" font-weight="400" fill="#efefef">24.5 GB</text>
+<path d="M408 136h10.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-10.2z" fill="#338ced"/>
+<text x="430.2" y="149.5" font-size="13" font-weight="600" fill="#efefef">1.4 GB</text>
+<path d="M407.5 107v52" stroke="#3d444d"/>
+<text x="24" y="200" font-size="14" font-weight="600" fill="#efefef">Hybrid search in a subfolder</text>
+<text x="24" y="218" font-size="12" fill="#9198a1">median response in ms, lower is better</text>
+<path d="M24 234h254.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-254.0z" fill="#6e7681"/>
+<text x="290.0" y="247.5" font-size="13" font-weight="400" fill="#efefef">944 ms</text>
+<path d="M24 258h66.5a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-66.5z" fill="#338ced"/>
+<text x="102.5" y="271.5" font-size="13" font-weight="600" fill="#efefef">258 ms</text>
+<path d="M23.5 229v52" stroke="#3d444d"/>
+<text x="408" y="200" font-size="14" font-weight="600" fill="#efefef">Semantic search, Turkish headings</text>
+<text x="408" y="218" font-size="12" fill="#9198a1">right note ranked first, higher is better</text>
+<path d="M408 234h169.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-169.2z" fill="#6e7681"/>
+<text x="589.2" y="247.5" font-size="13" font-weight="400" fill="#efefef">47%</text>
+<path d="M408 258h254.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-254.0z" fill="#338ced"/>
+<text x="674.0" y="271.5" font-size="13" font-weight="600" fill="#efefef">70%</text>
+<path d="M407.5 229v52" stroke="#3d444d"/>
+</svg>

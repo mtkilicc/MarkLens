@@ -98,13 +98,13 @@ pub fn save_markdown_file(
     state.watcher.watch(app, &canon, &content);
 
     // Auto-reindex in background if file sits inside an indexed Vector DB folder
-    if vector.is_path_in_indexed_folders(&canon) {
-        let ve = vector.inner().clone();
-        let target = canon.clone();
-        tauri::async_runtime::spawn(async move {
+    let ve = vector.inner().clone();
+    let target = canon.clone();
+    tauri::async_runtime::spawn(async move {
+        if ve.is_path_in_indexed_folders(&target) {
             let _ = ve.index_single_file(&target).await;
-        });
-    }
+        }
+    });
 
     Ok(ReadFileResponse {
         path: canon.to_string_lossy().to_string(),
@@ -282,41 +282,54 @@ pub fn get_home_dir() -> String {
 
 // ---------- Vector DB commands ----------
 
-#[tauri::command]
-pub fn vector_get_status(vector: State<'_, VectorEngine>) -> Result<VectorStatus, String> {
-    vector.status()
+/// Commands without `async` run on the UI thread, where a slow query or a busy database freezes the
+/// window. Everything that touches the database goes through here instead.
+async fn run_blocking<T, F>(vector: State<'_, VectorEngine>, job: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(VectorEngine) -> Result<T, String> + Send + 'static,
+{
+    let engine = vector.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || job(engine))
+        .await
+        .map_err(|e| format!("Vector DB task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn vector_update_config(
+pub async fn vector_get_status(vector: State<'_, VectorEngine>) -> Result<VectorStatus, String> {
+    run_blocking(vector, |v| v.status()).await
+}
+
+#[tauri::command]
+pub async fn vector_update_config(
     vector: State<'_, VectorEngine>,
     config: EmbedderConfig,
 ) -> Result<VectorStatus, String> {
-    vector.update_config(config)
+    run_blocking(vector, move |v| v.update_config(config)).await
 }
 
 #[tauri::command]
-pub fn vector_add_folder(
+pub async fn vector_add_folder(
     vector: State<'_, VectorEngine>,
     folder: String,
 ) -> Result<VectorStatus, String> {
-    vector.add_folder(folder)
+    run_blocking(vector, move |v| v.add_folder(folder)).await
 }
 
 #[tauri::command]
-pub fn vector_update_folder_rule(
+pub async fn vector_update_folder_rule(
     vector: State<'_, VectorEngine>,
     rule: FolderRule,
 ) -> Result<VectorStatus, String> {
-    vector.update_folder_rule(rule)
+    run_blocking(vector, move |v| v.update_folder_rule(rule)).await
 }
 
 #[tauri::command]
-pub fn vector_remove_folder(
+pub async fn vector_remove_folder(
     vector: State<'_, VectorEngine>,
     folder: String,
 ) -> Result<VectorStatus, String> {
-    vector.remove_folder(folder)
+    run_blocking(vector, move |v| v.remove_folder(folder)).await
 }
 
 #[tauri::command]
@@ -342,6 +355,14 @@ pub async fn vector_init_onnx(vector: State<'_, VectorEngine>) -> Result<VectorS
     vector.init_onnx().await
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSearchResult {
+    content_key: String,
+    #[serde(flatten)]
+    result: SearchResult,
+}
+
 #[tauri::command]
 pub async fn vector_search(
     vector: State<'_, VectorEngine>,
@@ -353,7 +374,7 @@ pub async fn vector_search(
     extension: Option<String>,
     include_isolated: Option<bool>,
     mode: Option<SearchMode>,
-) -> Result<Vec<SearchResult>, String> {
+) -> Result<Vec<AppSearchResult>, String> {
     let filter = SearchFilter {
         folder,
         collection,
@@ -363,9 +384,16 @@ pub async fn vector_search(
         include_isolated: include_isolated.unwrap_or(false),
         mode: mode.unwrap_or_default(),
     };
-    vector
+    let hits = vector
         .search_filtered(&query, top_k.unwrap_or(15), filter)
-        .await
+        .await?;
+    Ok(hits
+        .into_iter()
+        .map(|result| AppSearchResult {
+            content_key: result.content_key.clone(),
+            result,
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -394,4 +422,22 @@ pub async fn vector_related(
     vector
         .related(&path, content_preview.as_deref(), top_k.unwrap_or(8))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_results_carry_the_content_key_next_to_the_other_fields() {
+        let result: SearchResult = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/a.md", "fileName": "a.md", "title": "A", "heading": "A", "startLine": 1,
+            "endLine": 2, "snippet": "text", "score": 1.0, "semanticScore": 0.5
+        }))
+        .unwrap();
+        let json = serde_json::to_value(AppSearchResult { content_key: "k1".to_string(), result }).unwrap();
+        assert_eq!(json["contentKey"], "k1");
+        assert_eq!(json["path"], "/tmp/a.md");
+        assert_eq!(json["semanticScore"], 0.5);
+    }
 }

@@ -1370,6 +1370,13 @@ html[data-theme="dark"] .app.a4-mode .pane-view {
   gap: 6px;
   padding-right: 1px;
 }
+.vec-more-btn {
+  align-self: center;
+  flex-shrink: 0;
+  margin: 2px 0 6px;
+  padding: 5px 14px;
+}
+.vec-more-btn:disabled { opacity: 0.6; cursor: default; }
 .vec-empty {
   padding: 18px 10px;
   color: var(--fg-subtle);

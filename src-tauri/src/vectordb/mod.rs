@@ -1,5 +1,6 @@
 pub mod chunker;
 pub mod embedder;
+mod onnx_mapped;
 pub mod store;
 
 use crate::navigator::should_skip_dir;
@@ -84,7 +85,7 @@ impl Drop for IndexingGuard {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VectorProgressEvent {
     #[serde(default)]
@@ -93,14 +94,105 @@ pub struct VectorProgressEvent {
     pub skipped: usize,
     pub total: usize,
     pub current_file: String,
+    /// Position inside the current step: chunks of `current_file` while indexing, removed documents
+    /// while cleaning. `part_total` is 0 when there is nothing to show.
+    pub part_done: usize,
+    pub part_total: usize,
     pub done: bool,
     pub error: Option<String>,
+}
+
+/// Sends progress to the caller and to the heartbeat other processes read, each at its own pace.
+struct Progress<'a, F: FnMut(VectorProgressEvent)> {
+    store: Arc<Mutex<VectorStore>>,
+    pid: u32,
+    emit: &'a mut F,
+    last_emit: Option<Instant>,
+    last_heartbeat: Option<Instant>,
+}
+
+impl<F: FnMut(VectorProgressEvent)> Progress<'_, F> {
+    const EMIT_EVERY: Duration = Duration::from_millis(120);
+    const HEARTBEAT_EVERY: Duration = Duration::from_millis(1200);
+
+    /// Dropped when the last report was a moment ago.
+    fn report(&mut self, ev: VectorProgressEvent) {
+        let due = |last: Option<Instant>, every: Duration| last.map_or(true, |t| t.elapsed() >= every);
+        if due(self.last_heartbeat, Self::HEARTBEAT_EVERY) {
+            self.heartbeat(&ev);
+        }
+        if due(self.last_emit, Self::EMIT_EVERY) {
+            self.last_emit = Some(Instant::now());
+            (self.emit)(ev);
+        }
+    }
+
+    /// Always delivered: the start of a phase, or the end of the run.
+    fn announce(&mut self, ev: VectorProgressEvent) {
+        self.heartbeat(&ev);
+        self.last_emit = Some(Instant::now());
+        (self.emit)(ev);
+    }
+
+    fn heartbeat(&mut self, ev: &VectorProgressEvent) {
+        self.last_heartbeat = Some(Instant::now());
+        if let Ok(store) = self.store.lock() {
+            let _ = store.set_indexing_state(&IndexingState {
+                active: true,
+                pid: self.pid,
+                phase: ev.phase.clone(),
+                indexed: ev.indexed,
+                skipped: ev.skipped,
+                total: ev.total,
+                heartbeat_ms: now_millis(),
+            });
+        }
+    }
+}
+
+/// A document that waits for its embeddings.
+struct PendingDoc {
+    path: String,
+    mtime: i64,
+    hash: String,
+    title: String,
+    tags: Vec<String>,
+    chunks: Vec<chunker::DocChunk>,
+}
+
+/// Chunks embedded per step. Progress, heartbeat and cancellation happen between steps.
+const EMBED_BATCH_CHUNKS: usize = 32;
+/// Documents, or chunks of an older model, removed per transaction.
+const PRUNE_BATCH: usize = 200;
+const PRUNE_BATCH_CHUNKS: usize = 2000;
+
+fn short_file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The document that chunk number `chunk` (0-based, counted over the batch) belongs to, and the
+/// position inside that document.
+fn locate_chunk(batch: &[PendingDoc], chunk: usize) -> Option<(&PendingDoc, usize)> {
+    let mut offset = 0usize;
+    for doc in batch {
+        if chunk < offset + doc.chunks.len() {
+            return Some((doc, chunk - offset));
+        }
+        offset += doc.chunks.len();
+    }
+    None
 }
 
 #[derive(Clone)]
 pub struct VectorEngine {
     data_dir: PathBuf,
     store: Arc<Mutex<VectorStore>>,
+    /// Read-only connection for quick lookups. `store` can be busy for a long time while indexing.
+    reader: Arc<Mutex<VectorStore>>,
     embedder: Embedder,
     indexing: Arc<Mutex<bool>>,
     cancel_flag: Arc<AtomicBool>,
@@ -111,9 +203,11 @@ impl VectorEngine {
         let db_path = app_data_dir.join("vectors.db");
         let models_dir = default_shared_models_dir();
         let store = VectorStore::open(&db_path)?;
+        let reader = VectorStore::open_reader(&db_path)?;
         Ok(Self {
             data_dir: app_data_dir,
             store: Arc::new(Mutex::new(store)),
+            reader: Arc::new(Mutex::new(reader)),
             embedder: Embedder::new(models_dir),
             indexing: Arc::new(Mutex::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -125,13 +219,23 @@ impl VectorEngine {
         let db_path = app_data_dir.join("vectors.db");
         let models_dir = app_data_dir.join("models");
         let store = VectorStore::open(&db_path)?;
+        let reader = VectorStore::open_reader(&db_path)?;
         Ok(Self {
             data_dir: app_data_dir,
             store: Arc::new(Mutex::new(store)),
+            reader: Arc::new(Mutex::new(reader)),
             embedder: Embedder::new_mock_for_tests(models_dir),
             indexing: Arc::new(Mutex::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// One-time upgrades of an older database. Can take seconds, so call it from a background thread.
+    pub fn optimize_storage(&self) -> Result<(), String> {
+        self.store
+            .lock()
+            .map_err(|_| "Store lock poisoned".to_string())?
+            .optimize_schema()
     }
 
     pub fn cancel_reindex(&self) {
@@ -145,7 +249,7 @@ impl VectorEngine {
     pub fn status(&self) -> Result<VectorStatus, String> {
         let (stats, persisted) = {
             let store = self
-                .store
+                .reader
                 .lock()
                 .map_err(|_| "Store lock poisoned".to_string())?;
             (store.stats(), store.get_active_indexing_state())
@@ -289,14 +393,14 @@ impl VectorEngine {
     }
 
     pub fn is_path_in_indexed_folders(&self, path: &Path) -> bool {
-        let Ok(store) = self.store.lock() else { return false };
+        let Ok(store) = self.reader.lock() else { return false };
         let rules = store.get_folder_rules();
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         rules.iter().any(|r| canon.starts_with(Path::new(&r.path)))
     }
 
     pub fn is_allowed_resource_path(&self, path: &Path) -> bool {
-        let Ok(store) = self.store.lock() else { return false };
+        let Ok(store) = self.reader.lock() else { return false };
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let p_str = canon.to_string_lossy().to_string();
         if store.is_indexed_document(&p_str) {
@@ -449,12 +553,9 @@ impl VectorEngine {
                     "vector-progress",
                     VectorProgressEvent {
                         phase: "error".to_string(),
-                        indexed: 0,
-                        skipped: 0,
-                        total: 0,
-                        current_file: String::new(),
                         done: true,
                         error: Some(e.clone()),
+                        ..Default::default()
                     },
                 );
                 Err(e)
@@ -484,19 +585,19 @@ impl VectorEngine {
             local_flag: Arc::clone(&self.indexing),
             pid,
         };
-        if let Ok(store) = self.store.lock() {
-            let _ = store.set_indexing_state(&IndexingState {
-                active: true,
-                pid,
-                phase: "scanning".to_string(),
-                indexed: 0,
-                skipped: 0,
-                total: 0,
-                heartbeat_ms: now_millis(),
-            });
-        }
-
-        self.run_reindex_inner(filter_folder, filter_collection, pid, &mut on_progress)
+        // Declared after the guard: a refused run must not hold or outlive the machine-wide lock.
+        let _machine_lock = acquire_indexing_lock(self.embedder.models_dir())?;
+        // macOS slows an app down to background priority while its window is hidden.
+        let _activity = crate::app_nap::prevent("Indexing documents");
+        self.cancel_flag.store(false, Ordering::Relaxed);
+        let mut progress = Progress {
+            store: Arc::clone(&self.store),
+            pid,
+            emit: &mut on_progress,
+            last_emit: None,
+            last_heartbeat: None,
+        };
+        self.run_reindex_inner(filter_folder, filter_collection, &mut progress)
             .await
     }
 
@@ -504,12 +605,19 @@ impl VectorEngine {
         &self,
         filter_folder: Option<&str>,
         filter_collection: Option<&str>,
-        pid: u32,
-        on_progress: &mut F,
+        progress: &mut Progress<'_, F>,
     ) -> Result<ReindexSummary, String>
     where
         F: FnMut(VectorProgressEvent),
     {
+        progress.announce(VectorProgressEvent {
+            phase: "preparing".to_string(),
+            ..Default::default()
+        });
+        let this = self.clone();
+        // Best effort: indexing also works, only slower, without the upgrades.
+        let _ = tokio::task::spawn_blocking(move || this.optimize_storage()).await;
+
         let (rules, standalone, cfg) = {
             let store = self
                 .store
@@ -550,7 +658,6 @@ impl VectorEngine {
             })
             .collect();
 
-        self.cancel_flag.store(false, Ordering::Relaxed);
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<VectorProgressEvent>();
 
@@ -572,12 +679,9 @@ impl VectorEngine {
                     |dirs_scanned, files_found, cur_dir| {
                         let _ = tx.send(VectorProgressEvent {
                             phase: "scanning".to_string(),
-                            indexed: 0,
-                            skipped: 0,
                             total: files_found,
                             current_file: format!("{dirs_scanned} dirs · {cur_dir}"),
-                            done: false,
-                            error: None,
+                            ..Default::default()
                         });
                     },
                 );
@@ -603,50 +707,18 @@ impl VectorEngine {
             (files, seen)
         });
 
-        let mut last_scan_hb = Instant::now();
         while let Some(ev) = rx.recv().await {
-            if last_scan_hb.elapsed() >= Duration::from_millis(1200) {
-                last_scan_hb = Instant::now();
-                if let Ok(store) = self.store.lock() {
-                    let _ = store.set_indexing_state(&IndexingState {
-                        active: true,
-                        pid,
-                        phase: "scanning".to_string(),
-                        indexed: 0,
-                        skipped: 0,
-                        total: ev.total,
-                        heartbeat_ms: now_millis(),
-                    });
-                }
-            }
-            on_progress(ev);
+            progress.report(ev);
         }
         let (files, seen) = scan_handle
             .await
             .map_err(|e| format!("Scan task failed: {e}"))?;
 
-        if self.cancel_flag.load(Ordering::Relaxed) {
-            on_progress(VectorProgressEvent {
-                phase: "cancelled".to_string(),
-                indexed: 0,
-                skipped: 0,
-                total: files.len(),
-                current_file: String::new(),
-                done: true,
-                error: None,
-            });
-            let stats = self
-                .store
-                .lock()
-                .map_err(|_| "Store lock poisoned".to_string())?
-                .stats();
-            return Ok(ReindexSummary {
-                indexed: 0,
-                skipped: 0,
-                pruned: 0,
-                total: files.len(),
-                stats,
-            });
+        let total = files.len();
+        let mut indexed = 0usize;
+        let mut skipped = 0usize;
+        if self.is_cancelled() {
+            return self.finish_reindex(progress, "cancelled", indexed, skipped, 0, total);
         }
 
         // Preload (mtime, content_hash) once so unchanged files skip disk reads & SHA-256 completely.
@@ -658,106 +730,33 @@ impl VectorEngine {
             store.get_indexed_mtimes(&model_id)
         };
 
-        let total = files.len();
-        let mut indexed = 0usize;
-        let mut skipped = 0usize;
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut last_hb = Instant::now() - Duration::from_secs(5);
-        let mut model_load_announced = false;
-
-        struct PendingDoc {
-            p_str: String,
-            mtime: i64,
-            hash: String,
-            title: String,
-            tags: Vec<String>,
-            chunks: Vec<chunker::DocChunk>,
-        }
-        let mut pending_batch: Vec<PendingDoc> = Vec::new();
-        let mut pending_chunk_count = 0usize;
-        const EMBED_BATCH_CHUNKS: usize = 32;
-
-        let flush_batch = |batch: &mut Vec<PendingDoc>,
-                           chunk_count: &mut usize,
-                           indexed_cnt: &mut usize,
-                           announced: &mut bool,
-                           last_emit_t: &mut Instant,
-                           last_hb_t: &mut Instant,
-                           skipped_cnt: usize,
-                           on_prog: &mut F| {
-            // Helper closure cannot be async with mutable borrow; flushed inline below.
-            let _ = (batch, chunk_count, indexed_cnt, announced, last_emit_t, last_hb_t, skipped_cnt, on_prog);
-        };
-        let _ = flush_batch;
+        let mut pending: Vec<PendingDoc> = Vec::new();
+        let mut pending_chunks = 0usize;
 
         for (i, file) in files.iter().enumerate() {
-            if self.cancel_flag.load(Ordering::Relaxed) {
-                on_progress(VectorProgressEvent {
-                    phase: "cancelled".to_string(),
-                    indexed,
-                    skipped,
-                    total,
-                    current_file: String::new(),
-                    done: true,
-                    error: None,
-                });
-                let stats = self
-                    .store
-                    .lock()
-                    .map_err(|_| "Store lock poisoned".to_string())?
-                    .stats();
-                return Ok(ReindexSummary {
-                    indexed,
-                    skipped,
-                    pruned: 0,
-                    total,
-                    stats,
-                });
+            if self.is_cancelled() {
+                break;
+            }
+            if i % 8 == 0 {
+                tokio::task::yield_now().await;
             }
 
             let p_str = file.to_string_lossy().to_string();
-            let short_name = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
+            progress.report(VectorProgressEvent {
+                phase: "indexing".to_string(),
+                indexed,
+                skipped,
+                total,
+                current_file: short_file_name(&p_str),
+                ..Default::default()
+            });
 
             // Fast path: unchanged mtime + existing chunks for current model_id => skip without reading file.
             let mtime = file_mtime(file);
-            if let Some((old_mtime, _)) = existing_mtimes.get(&p_str) {
-                if *old_mtime == mtime {
-                    skipped += 1;
-                    if last_hb.elapsed() >= Duration::from_millis(1200) {
-                        last_hb = Instant::now();
-                        if let Ok(store) = self.store.lock() {
-                            let _ = store.set_indexing_state(&IndexingState {
-                                active: true,
-                                pid,
-                                phase: "indexing".to_string(),
-                                indexed,
-                                skipped,
-                                total,
-                                heartbeat_ms: now_millis(),
-                            });
-                        }
-                    }
-                    if last_emit.elapsed() >= Duration::from_millis(120) || indexed + skipped == total {
-                        last_emit = Instant::now();
-                        on_progress(VectorProgressEvent {
-                            phase: "indexing".to_string(),
-                            indexed,
-                            skipped,
-                            total,
-                            current_file: short_name,
-                            done: false,
-                            error: None,
-                        });
-                    }
-                    if i % 16 == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                    continue;
-                }
+            let known = existing_mtimes.get(&p_str);
+            if known.is_some_and(|(old_mtime, _)| *old_mtime == mtime) {
+                skipped += 1;
+                continue;
             }
 
             let Ok(raw) = std::fs::read_to_string(file) else {
@@ -765,14 +764,12 @@ impl VectorEngine {
                 continue;
             };
             let hash = sha256_hex(&raw);
-            if let Some((_, old_hash)) = existing_mtimes.get(&p_str) {
-                if old_hash == &hash {
-                    if let Ok(store) = self.store.lock() {
-                        let _ = store.touch_document_mtime(&p_str, mtime);
-                    }
-                    skipped += 1;
-                    continue;
+            if known.is_some_and(|(_, old_hash)| *old_hash == hash) {
+                if let Ok(store) = self.store.lock() {
+                    let _ = store.touch_document_mtime(&p_str, mtime);
                 }
+                skipped += 1;
+                continue;
             }
 
             let (_, title, tags, chunks) = VectorStore::prepare_document_chunks(&raw, file);
@@ -782,219 +779,227 @@ impl VectorEngine {
             }
 
             // Content-hash embedding reuse: identical duplicate files never recompute ONNX vectors!
-            let reused = {
-                let store = self
-                    .store
-                    .lock()
-                    .map_err(|_| "Store lock poisoned".to_string())?;
-                store.find_embeddings_by_content_hash(&hash, &model_id, chunks.len())
-            };
-            if let Some(vecs) = reused {
+            {
                 let mut store = self
                     .store
                     .lock()
                     .map_err(|_| "Store lock poisoned".to_string())?;
-                store.upsert_document(&p_str, mtime, &hash, &title, &tags, &chunks, &vecs, &model_id)?;
-                indexed += 1;
-            } else {
-                pending_chunk_count += chunks.len();
-                pending_batch.push(PendingDoc {
-                    p_str,
-                    mtime,
-                    hash,
-                    title,
-                    tags,
-                    chunks,
-                });
+                if let Some(vecs) =
+                    store.find_embeddings_by_content_hash(&hash, &model_id, chunks.len())
+                {
+                    store.upsert_document(&p_str, mtime, &hash, &title, &tags, &chunks, &vecs, &model_id)?;
+                    indexed += 1;
+                    continue;
+                }
             }
 
-            let should_flush = pending_chunk_count >= EMBED_BATCH_CHUNKS || i + 1 == total;
-            if should_flush && !pending_batch.is_empty() {
-                if cfg.provider == EmbedderProvider::OnnxMultilingual
-                    && !self.embedder.is_onnx_loaded()
-                    && !model_load_announced
-                {
-                    model_load_announced = true;
-                    if let Ok(store) = self.store.lock() {
-                        let _ = store.set_indexing_state(&IndexingState {
-                            active: true,
-                            pid,
-                            phase: "loading_model".to_string(),
-                            indexed,
-                            skipped,
-                            total,
-                            heartbeat_ms: now_millis(),
-                        });
-                    }
-                    on_progress(VectorProgressEvent {
-                        phase: "loading_model".to_string(),
-                        indexed,
-                        skipped,
-                        total,
-                        current_file: "MultilingualE5Small ONNX".to_string(),
-                        done: false,
-                        error: None,
-                    });
-                }
-
-                let mut flat_texts: Vec<String> = Vec::with_capacity(pending_chunk_count);
-                for doc in &pending_batch {
-                    for c in &doc.chunks {
-                        flat_texts.push(c.text.clone());
-                    }
-                }
-                let all_vecs = self.embedder.embed_documents(&cfg, &flat_texts).await?;
-                let mut offset = 0usize;
-                {
-                    let mut store = self
-                        .store
-                        .lock()
-                        .map_err(|_| "Store lock poisoned".to_string())?;
-                    for doc in pending_batch.drain(..) {
-                        let len = doc.chunks.len();
-                        let slice = &all_vecs[offset..(offset + len)];
-                        store.upsert_document(
-                            &doc.p_str,
-                            doc.mtime,
-                            &doc.hash,
-                            &doc.title,
-                            &doc.tags,
-                            &doc.chunks,
-                            slice,
-                            &model_id,
-                        )?;
-                        offset += len;
-                        indexed += 1;
-                    }
-                }
-                pending_chunk_count = 0;
-                last_hb = Instant::now();
-                if let Ok(store) = self.store.lock() {
-                    let _ = store.set_indexing_state(&IndexingState {
-                        active: true,
-                        pid,
-                        phase: "indexing".to_string(),
-                        indexed,
-                        skipped,
-                        total,
-                        heartbeat_ms: now_millis(),
-                    });
-                }
-                last_emit = Instant::now();
-                on_progress(VectorProgressEvent {
-                    phase: "indexing".to_string(),
-                    indexed,
-                    skipped,
-                    total,
-                    current_file: short_name,
-                    done: false,
-                    error: None,
-                });
-                tokio::task::yield_now().await;
-            } else if last_emit.elapsed() >= Duration::from_millis(120) || indexed + skipped == total {
-                last_emit = Instant::now();
-                on_progress(VectorProgressEvent {
-                    phase: "indexing".to_string(),
-                    indexed,
-                    skipped,
-                    total,
-                    current_file: short_name,
-                    done: false,
-                    error: None,
-                });
-            }
-            if i % 8 == 0 {
-                tokio::task::yield_now().await;
+            pending_chunks += chunks.len();
+            pending.push(PendingDoc {
+                path: p_str,
+                mtime,
+                hash,
+                title,
+                tags,
+                chunks,
+            });
+            if pending_chunks >= EMBED_BATCH_CHUNKS {
+                let batch = std::mem::take(&mut pending);
+                pending_chunks = 0;
+                indexed = self
+                    .embed_and_store(&cfg, &model_id, batch, progress, indexed, skipped, total)
+                    .await?;
             }
         }
+        if !pending.is_empty() && !self.is_cancelled() {
+            indexed = self
+                .embed_and_store(&cfg, &model_id, pending, progress, indexed, skipped, total)
+                .await?;
+        }
+        if self.is_cancelled() {
+            return self.finish_reindex(progress, "cancelled", indexed, skipped, 0, total);
+        }
 
-        // Flush any remaining docs (e.g., if last file was skipped/reused while pending_batch was non-empty)
-        if !pending_batch.is_empty() && !self.cancel_flag.load(Ordering::Relaxed) {
-            let mut flat_texts: Vec<String> = Vec::with_capacity(pending_chunk_count);
-            for doc in &pending_batch {
-                for c in &doc.chunks {
-                    flat_texts.push(c.text.clone());
-                }
-            }
-            let all_vecs = self.embedder.embed_documents(&cfg, &flat_texts).await?;
-            let mut offset = 0usize;
-            let mut store = self
+        let missing: Vec<String> = {
+            let store = self
                 .store
                 .lock()
                 .map_err(|_| "Store lock poisoned".to_string())?;
-            for doc in pending_batch.drain(..) {
-                let len = doc.chunks.len();
-                let slice = &all_vecs[offset..(offset + len)];
-                store.upsert_document(
-                    &doc.p_str,
+            let known: Vec<String> = if scoped {
+                let filter = SearchFilter {
+                    include_isolated: true,
+                    ..Default::default()
+                };
+                let prefixes: Vec<String> = selected_rules.iter().map(|r| r.path.clone()).collect();
+                store
+                    .list_documents(&filter, Some(&prefixes), &[], None, 100_000, 0)?
+                    .into_iter()
+                    .map(|d| d.path)
+                    .collect()
+            } else {
+                store.document_paths()?
+            };
+            known.into_iter().filter(|p| !seen.contains(p)).collect()
+        };
+
+        // Removed in batches: the store is free in between, and Stop works here too.
+        let mut pruned = 0usize;
+        for batch in missing.chunks(PRUNE_BATCH) {
+            if self.is_cancelled() {
+                break;
+            }
+            self.store
+                .lock()
+                .map_err(|_| "Store lock poisoned".to_string())?
+                .remove_documents(batch)?;
+            pruned += batch.len();
+            progress.report(VectorProgressEvent {
+                phase: "cleaning".to_string(),
+                indexed,
+                skipped,
+                total,
+                part_done: pruned,
+                part_total: missing.len(),
+                ..Default::default()
+            });
+            tokio::task::yield_now().await;
+        }
+        let mut stale_chunks = 0usize;
+        while !scoped && !self.is_cancelled() {
+            let n = self
+                .store
+                .lock()
+                .map_err(|_| "Store lock poisoned".to_string())?
+                .prune_stale_model_chunks(&model_id, PRUNE_BATCH_CHUNKS)
+                .unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            stale_chunks += n;
+            tokio::task::yield_now().await;
+        }
+        if self.is_cancelled() {
+            return self.finish_reindex(progress, "cancelled", indexed, skipped, pruned, total);
+        }
+
+        if pruned + stale_chunks >= 50 {
+            progress.announce(VectorProgressEvent {
+                phase: "compacting".to_string(),
+                indexed,
+                skipped,
+                total,
+                ..Default::default()
+            });
+            let store_arc = Arc::clone(&self.store);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = store_arc.lock() {
+                    let _ = store.compact();
+                }
+            })
+            .await;
+        }
+        self.finish_reindex(progress, "done", indexed, skipped, pruned, total)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Relaxed)
+    }
+
+    /// Embed the batch step by step, then write its documents. Returns the new number of indexed
+    /// documents. When cancelled midway, documents that are fully embedded are still written.
+    #[allow(clippy::too_many_arguments)]
+    async fn embed_and_store<F>(
+        &self,
+        cfg: &EmbedderConfig,
+        model_id: &str,
+        batch: Vec<PendingDoc>,
+        progress: &mut Progress<'_, F>,
+        mut indexed: usize,
+        skipped: usize,
+        total: usize,
+    ) -> Result<usize, String>
+    where
+        F: FnMut(VectorProgressEvent),
+    {
+        if cfg.provider == EmbedderProvider::OnnxMultilingual && !self.embedder.is_onnx_loaded() {
+            progress.announce(VectorProgressEvent {
+                phase: "loading_model".to_string(),
+                indexed,
+                skipped,
+                total,
+                current_file: "MultilingualE5Small ONNX".to_string(),
+                ..Default::default()
+            });
+        }
+        let texts: Vec<String> = batch
+            .iter()
+            .flat_map(|d| d.chunks.iter().map(|c| c.text.clone()))
+            .collect();
+        let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for step in texts.chunks(EMBED_BATCH_CHUNKS) {
+            if self.is_cancelled() {
+                break;
+            }
+            vecs.extend(self.embedder.embed_documents(cfg, step).await?);
+            if let Some((doc, pos)) = locate_chunk(&batch, vecs.len().saturating_sub(1)) {
+                progress.report(VectorProgressEvent {
+                    phase: "indexing".to_string(),
+                    indexed,
+                    skipped,
+                    total,
+                    current_file: short_file_name(&doc.path),
+                    part_done: pos + 1,
+                    part_total: doc.chunks.len(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let mut rest = vecs.as_slice();
+        for doc in &batch {
+            if rest.len() < doc.chunks.len() {
+                break;
+            }
+            let (doc_vecs, tail) = rest.split_at(doc.chunks.len());
+            rest = tail;
+            // Locked per document, so searches do not wait for the whole batch.
+            self.store
+                .lock()
+                .map_err(|_| "Store lock poisoned".to_string())?
+                .upsert_document(
+                    &doc.path,
                     doc.mtime,
                     &doc.hash,
                     &doc.title,
                     &doc.tags,
                     &doc.chunks,
-                    slice,
-                    &model_id,
+                    doc_vecs,
+                    model_id,
                 )?;
-                offset += len;
-                indexed += 1;
-            }
+            indexed += 1;
         }
+        Ok(indexed)
+    }
 
-        let pruned = if !scoped {
-            let mut store = self
-                .store
-                .lock()
-                .map_err(|_| "Store lock poisoned".to_string())?;
-            let n = store.prune_missing_documents(&seen)?;
-            let stale_n = store.prune_stale_model_chunks(&model_id).unwrap_or(0);
-            if n + stale_n >= 50 {
-                let _ = store.compact();
-            }
-            n
-        } else {
-            let mut store = self
-                .store
-                .lock()
-                .map_err(|_| "Store lock poisoned".to_string())?;
-            let existing = store.list_documents(
-                &SearchFilter {
-                    include_isolated: true,
-                    ..Default::default()
-                },
-                Some(
-                    &selected_rules
-                        .iter()
-                        .map(|r| r.path.clone())
-                        .collect::<Vec<_>>(),
-                ),
-                &[],
-                None,
-                100_000,
-                0,
-            )?;
-            let mut count = 0usize;
-            for doc in existing {
-                if !seen.contains(&doc.path) {
-                    store.remove_document(&doc.path)?;
-                    count += 1;
-                }
-            }
-            if count >= 50 {
-                let _ = store.compact();
-            }
-            count
-        };
-
-        on_progress(VectorProgressEvent {
-            phase: "done".to_string(),
+    fn finish_reindex<F>(
+        &self,
+        progress: &mut Progress<'_, F>,
+        phase: &str,
+        indexed: usize,
+        skipped: usize,
+        pruned: usize,
+        total: usize,
+    ) -> Result<ReindexSummary, String>
+    where
+        F: FnMut(VectorProgressEvent),
+    {
+        progress.announce(VectorProgressEvent {
+            phase: phase.to_string(),
             indexed,
             skipped,
             total,
-            current_file: String::new(),
             done: true,
-            error: None,
+            ..Default::default()
         });
-
         let stats = self
             .store
             .lock()
@@ -1291,6 +1296,28 @@ pub fn open_in_desktop_app(path: &str) -> Result<String, String> {
             .spawn()
             .map_err(|e| e.to_string())?;
         return Ok(target);
+    }
+}
+
+/// One indexing job per machine (app, CLI and MCP servers share the models folder, whatever their
+/// data folder). The system releases the lock when the process ends, even after a crash.
+fn acquire_indexing_lock(models_dir: &Path) -> Result<Option<std::fs::File>, String> {
+    let _ = std::fs::create_dir_all(models_dir);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(models_dir.join("indexing.lock"))
+    else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err("Indexing is already running in another MarkLens process.".to_string())
+        }
+        // File systems without lock support must not block indexing.
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
     }
 }
 
@@ -1830,6 +1857,141 @@ mod tests {
         assert!(hits[0].file_name == "note.md");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn second_indexing_job_on_the_machine_is_refused() {
+        let base = std::env::temp_dir().join(format!("marklens-index-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let engine = VectorEngine::new_for_tests(base.join("data")).unwrap();
+        let held = acquire_indexing_lock(engine.embedder.models_dir()).unwrap();
+        assert!(held.is_some());
+        let err = engine.reindex_with_progress(None, None, |_| {}).await.unwrap_err();
+        assert!(err.contains("another MarkLens process"), "{err}");
+        assert!(!engine.status().unwrap().indexing);
+        drop(held);
+        assert!(engine.reindex_with_progress(None, None, |_| {}).await.is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A document that is split into many chunks.
+    fn long_markdown(sections: usize) -> String {
+        (0..sections)
+            .map(|i| format!("## Section {i}\nParagraph number {i} about topic {i}.\n\n"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn status_does_not_wait_for_a_busy_store() {
+        let base = std::env::temp_dir().join(format!("marklens-busy-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let engine = VectorEngine::new_for_tests(base.join("data")).unwrap();
+        let busy = engine.store.lock().unwrap();
+        let other = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(other.status().map(|s| s.stats.document_count));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("status() waited for the store"), Ok(0));
+        drop(busy);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn long_document_reports_chunk_progress_and_can_be_stopped() {
+        let base = std::env::temp_dir().join(format!("marklens-chunk-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let docs = base.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("long.md"), long_markdown(EMBED_BATCH_CHUNKS * 5)).unwrap();
+        let engine = VectorEngine::new_for_tests(base.join("data")).unwrap();
+        engine.add_folder(docs.to_string_lossy().to_string()).unwrap();
+
+        // Stop in the middle of the document: nothing half-indexed is written.
+        let mut beats = 0;
+        let mut progress = Progress {
+            store: Arc::clone(&engine.store),
+            pid: std::process::id(),
+            emit: &mut |ev: VectorProgressEvent| {
+                if ev.part_total > 0 {
+                    beats += 1;
+                    engine.cancel_reindex();
+                }
+            },
+            last_emit: None,
+            last_heartbeat: None,
+        };
+        let raw = std::fs::read_to_string(docs.join("long.md")).unwrap();
+        let (hash, title, tags, chunks) =
+            VectorStore::prepare_document_chunks(&raw, &docs.join("long.md"));
+        let n_chunks = chunks.len();
+        assert!(n_chunks > EMBED_BATCH_CHUNKS * 2);
+        let doc = PendingDoc { path: "/long.md".into(), mtime: 1, hash, title, tags, chunks };
+        let cfg = EmbedderConfig::default();
+        let indexed = engine
+            .embed_and_store(&cfg, &cfg.model_id(), vec![doc], &mut progress, 0, 0, 1)
+            .await
+            .unwrap();
+        assert_eq!((indexed, beats), (0, 1));
+        assert_eq!(engine.status().unwrap().stats.document_count, 0);
+
+        // A normal run indexes it completely.
+        let summary = engine.reindex_with_progress(None, None, |_| {}).await.unwrap();
+        assert_eq!(summary.indexed, 1);
+        assert_eq!(summary.stats.chunk_count, n_chunks);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn deleted_files_are_cleaned_up_in_batches_with_progress() {
+        let base = std::env::temp_dir().join(format!("marklens-clean-batches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let docs = base.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let n = PRUNE_BATCH + 5;
+        for i in 0..n {
+            std::fs::write(docs.join(format!("n{i}.md")), format!("# Note {i}\nBody of note {i}.")).unwrap();
+        }
+        let engine = VectorEngine::new_for_tests(base.join("data")).unwrap();
+        engine.add_folder(docs.to_string_lossy().to_string()).unwrap();
+        assert_eq!(engine.reindex_with_progress(None, None, |_| {}).await.unwrap().indexed, n);
+
+        for i in 1..n {
+            std::fs::remove_file(docs.join(format!("n{i}.md"))).unwrap();
+        }
+        let mut phases: Vec<String> = Vec::new();
+        let summary = engine
+            .reindex_with_progress(None, None, |ev| {
+                if phases.last() != Some(&ev.phase) {
+                    phases.push(ev.phase);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!((summary.pruned, summary.skipped), (n - 1, 1));
+        assert_eq!(summary.stats.document_count, 1);
+        assert_eq!(phases.first().map(String::as_str), Some("preparing"));
+        assert!(phases.iter().any(|p| p == "compacting"), "{phases:?}");
+        assert_eq!(phases.last().map(String::as_str), Some("done"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chunk_position_is_found_inside_the_batch() {
+        let doc = |path: &str, n: usize| PendingDoc {
+            path: path.into(),
+            mtime: 0,
+            hash: String::new(),
+            title: String::new(),
+            tags: Vec::new(),
+            chunks: chunker::chunk_markdown(&long_markdown(n), "t").chunks,
+        };
+        let batch = [doc("a", 3), doc("b", 40)];
+        let first = batch[0].chunks.len();
+        let at = |i| locate_chunk(&batch, i).map(|(d, pos)| (d.path.as_str(), pos));
+        assert_eq!(at(0), Some(("a", 0)));
+        assert_eq!(at(first), Some(("b", 0)));
+        assert_eq!(at(first + batch[1].chunks.len()), None);
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+mod app_nap;
 pub mod cli;
 pub mod commands;
 pub mod mcp;
@@ -295,6 +296,11 @@ pub fn run() {
             };
             let vector = VectorEngine::new(data_dir.clone())
                 .map_err(|e| std::io::Error::other(e))?;
+            // Upgrading an older database reads it completely, so the window does not wait for it.
+            let upgrade = vector.clone();
+            std::thread::spawn(move || {
+                let _ = upgrade.optimize_storage();
+            });
             app.manage(vector);
             let db_watcher = watcher::VectorDbWatcher::start(app.handle().clone(), &data_dir);
             app.manage(db_watcher);

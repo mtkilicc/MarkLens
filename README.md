@@ -2,7 +2,7 @@
 
 Lightweight, cross-platform (**macOS, Windows, Linux**) Markdown **Edit + View** desktop application built with **Tauri v2 (Rust) + CodeMirror 6 + `markdown-it` + offline Mermaid/KaTeX + local SQLite hybrid Vector DB**.
 
-> **Status:** `v0.3.0` pre-release — **macOS (Apple Silicon / arm64)** is built, signed (ad-hoc), and verified, including **live offline Multilingual E5 ONNX** (`intfloat/multilingual-e5-small`). **Windows, Linux, and local HTTP embedding endpoints** are implemented and ready to build/test, but have **not yet been verified on real target environments** (see the [Test & Verification Matrix](#test--verification-matrix) below).
+> **Status:** `v0.4.0` pre-release — **macOS (Apple Silicon / arm64)** is built, signed (ad-hoc), and verified, including **live offline Multilingual E5 ONNX** (`intfloat/multilingual-e5-small`). **Windows, Linux, and local HTTP embedding endpoints** are implemented and ready to build/test, but have **not yet been verified on real target environments** (see the [Test & Verification Matrix](#test--verification-matrix) below).
 
 ## Key Features
 - **Single-screen Split Edit + View:** `Cmd/Ctrl+1` Edit · `Cmd/Ctrl+2` Split · `Cmd/Ctrl+3` View.
@@ -19,8 +19,9 @@ Lightweight, cross-platform (**macOS, Windows, Linux**) Markdown **Edit + View**
   - **Isolated Folders:** Mark sensitive folders as **isolated** (`--isolated` in CLI, `isolated: true` in MCP, or the checkbox in the folder rule editor) so they never leak into unfiltered searches — query them explicitly by folder/collection scope or `--include-isolated` / `includeIsolated`.
   - **Live DB Size, Cross-Process Status & `Compact` (`VACUUM`):** View exact `vectors.db` disk usage (including `-wal`/`-shm`), active model, unique vs total doc counts, stale-model re-index banner, and live SQLite heartbeat `indexing` progress across GUI/CLI/MCP.
   - **Subfolder Search Scoping:** Narrow any search to a specific collection, indexed root, current file's folder, **any arbitrary subfolder** (`📁` picker), or jump straight from a folder's hover `⌕` button in the **Files** sidebar.
-  - **Search Modes (`Hybrid` | `Exact` | `Semantic`):** Toggle right beneath the search bar (or pass `mode` in MCP / `--mode` in CLI) between **Hybrid** (vector + FTS5 BM25 RRF fusion), **Exact** (instant FTS5 `AND` & `"quoted phrase"` match, skips vector scan), and **Semantic** (pure cosine vector similarity).
-  - **Fast Parallel Scanner & Live Cancel:** Pre-compiled extension-first matcher, zero-`stat()` `d_type` traversal (skips symlink cycles and universal dev/build/bundle caches like `node_modules`, `go-modcache`, `pkg/mod`, `vendor`, `bower_components`, `.terraform`, `.direnv`, `.pnpm-store`, `.yarn`, `.npm`, `site-packages`, `Pods`, `DerivedData`, `.app`/`.framework`), `mtime` skip pre-check (0 disk reads for unchanged files), live scanning progress, and a **Stop** button to cancel cleanly without losing indexed data.
+  - **Search Modes (`Hybrid` | `Exact` | `Semantic`):** Toggle right beneath the search bar (or pass `mode` in MCP / `--mode` in CLI) between **Hybrid** (vector + FTS5 BM25 RRF fusion), **Exact** (instant FTS5 `AND` & `"quoted phrase"` match, skips vector scan), and **Semantic** (pure cosine vector similarity, no archive or recency adjustment). Turkish `I/ı/İ/i` match in every case.
+  - **Show More:** Results open 15 at a time; **Show more** continues to the last match. Use `--top-k` in the CLI and `topK` (up to 50) in MCP.
+  - **Fast Parallel Scanner & Live Cancel:** Pre-compiled extension-first matcher, zero-`stat()` `d_type` traversal (skips symlink cycles and universal dev/build/bundle caches like `node_modules`, `go-modcache`, `pkg/mod`, `vendor`, `bower_components`, `.terraform`, `.direnv`, `.pnpm-store`, `.yarn`, `.npm`, `site-packages`, `Pods`, `DerivedData`, `.app`/`.framework`), `mtime` skip pre-check (0 disk reads for unchanged files), live progress down to the part of a long file (also in the CLI, on stderr), and a **Stop** button to cancel cleanly without losing indexed data.
   - **Flexible global + per-folder indexing rules (`.md`-only by default) & Collections:** Configure `Include Extensions`, `Exclude Extensions`, and `Exclude Globs` (e.g. `draft*, Archive/**`) globally with quick chips (`md`, `txt`, `markdown`, `mdx`, `*`), or override per folder via the inline rule editor (`⚙`). Group folders under named **Collections** (e.g. `docs`, `notes`) and filter search from the dropdown or MCP/CLI. The `*` wildcard indexes text files while skipping known binaries, NUL-byte files, and files over 2 MB.
   - **Native MCP Server (stdio JSON-RPC 2.0) & Client CLI:** Give any AI client (Claude Desktop, Cursor, Claude Code, Codex, Antigravity) direct access to index folders/files, search by collection/tag/extension, read heading outlines/sections, list tags, and open docs in the GUI — sharing the exact same SQLite **WAL** `vectors.db` with **live GUI sync** (`notify` watcher). Click **Copy MCP Config** inside **Vector DB → MCP & CLI**.
   - Auto-reindexes saved files belonging to indexed folders according to the most-specific matching folder rule.
@@ -28,6 +29,21 @@ Lightweight, cross-platform (**macOS, Windows, Linux**) Markdown **Edit + View**
 - **Direct Keyboard Shortcuts & 1-Click Dark Mode:** Capture-phase `Cmd/Ctrl` shortcuts work directly from the keyboard (with menu-accelerator dedup), and the theme button toggles Dark ↔ Light in one click (`Alt/Option+Click` restores System theme).
 - **Clean Search & Find UI:** Debounced live search with `<mark>` snippet highlights, collapsible Vector DB footer bar, rule summary pills, and theme-matched CodeMirror Find/Replace bar.
 - **Full Offline Markdown Support:** CommonMark + GFM, YAML frontmatter cards (`YYYY-MM-DD` date formatting), GitHub Alerts, interactive task lists, footnotes, definition lists, `==mark==`, `~sub~`, `^sup^`, syntax-highlighted code blocks (with Copy), cached **Mermaid v11** diagrams (with `<foreignObject>` + `<style>` preserved & click-to-zoom lightbox), **KaTeX** math, relative `.md` links, `[[Wikilinks]]`, safe local images (`mdlocal://`), and **DOMPurify** XSS sanitization + strict CSP.
+
+## Performance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-dark.svg">
+  <img src="docs/assets/benchmark-light.svg" alt="v0.3.0 and v0.4.0 compared: re-embedding 11 and 61 chunks per second, peak memory 24.5 and 1.4 GB, hybrid search in a subfolder 944 and 258 ms, right note ranked first by Semantic search for Turkish headings 47% and 70%" width="800">
+</picture>
+
+Measured on a real library: **10,581 files scanned, 139,795 chunks**. A full re-index embedded 10,010 files in **28 min 53 s** (Apple M4 Max, on the CPU), and `marklens status` answers in 0.03 s. Method, all numbers and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| Download (macOS arm64) | Size |
+| --- | ---: |
+| `MarkLens-0.4.0-macos-arm64.zip` | 17.2 MB |
+| `MarkLens.app` installed | 38 MB |
+| Embedding model, downloaded once on first use | ~480 MB |
 
 ## MCP Server & CLI
 
@@ -76,6 +92,8 @@ marklens index ~/Private --collection private --isolated
 marklens search "hybrid search" --mode hybrid --collection docs --json
 marklens search "policy" --include-isolated --json
 marklens search '"quoted phrase"' --mode exact --json
+marklens search "release checklist" --top-k 50
+marklens reindex
 marklens read ~/Notes/guide.md --outline
 marklens list --tag architecture
 marklens tags --collection docs
@@ -101,24 +119,25 @@ marklens mcp
 | `Cmd/Ctrl+[` / `]` | Back / Forward |
 | `Cmd/Ctrl+Alt+]` / `[` | Expand All / Collapse All Folders (Files Explorer, bounded) |
 
-## Test & Verification Matrix (`v0.3.0`)
+## Test & Verification Matrix (`v0.4.0`)
 
 ### Tested & Verified
 - **JavaScript Renderer & Security (`node --test tests/renderer.test.mjs`):** 16/16 passed — YAML frontmatter & `YYYY-MM-DD` dates, GFM tables/strikethrough/mark/sub/sup/footnotes/deflist, interactive task lists, GitHub Alerts, KaTeX vs currency safety, Mermaid encoding + `sanitizeMermaidSvg` (`<foreignObject>` & `<style>` preserved, `<script>`/`onerror` stripped), code highlighting, wikilinks, `mdlocal://` rewrite, DOMPurify XSS neutralization, and `buildStandalonePdfHtml`.
-- **Rust Backend (`cargo test`):** 20/20 passed — Markdown-aware chunker, `.md`-only default + flexible global/per-folder Vector DB rules (`txt`, `draft*`, `Archive/**`, include/exclude globs, `*` text wildcard excluding binaries/NUL-byte blobs), legacy `Vec<String>` → `Vec<FolderRule>` migration, **legacy `fast_local_hash` → `onnx_multilingual` migration & stale doc counter**, **canonical duplicate collapse & Active-over-Archive ranking**, **isolated folder exclusion & opt-in**, **cross-process SQLite `indexing` heartbeat & `go-modcache` skip**, collections, inline `#tags`, ad-hoc files, heading outline/section slices, symlink-cycle safety, fast `mtime` skip, cancellation, `Exact` / `Semantic` / `Hybrid` search modes, subfolder prefix isolation & `VACUUM` compact, in-memory MCP JSON-RPC 2.0 protocol end-to-end test, CLI positional dash handling, link/wikilink resolver, and real multi-page A4 Turkish PDF generation via Chrome headless.
-- **Offline Multilingual ONNX (`intfloat/multilingual-e5-small`, live E2E):** 8/8 checks passed against compiled `MarkLens.app/Contents/MacOS/marklens` — unauthenticated HTTPS download & local cache (~481 MB in app data), `activeModel: onnx-multilingual-e5-small-384`, `go-modcache` skipped, exact Turkish phrases #1, cross-lingual EN→TR semantic query #1 (`0.852`), Turkish paraphrase semantic query #1 (`0.854`), unfiltered query returns `Active` doc #1 with archive copy collapsed (`dup=1`) and zero isolated leaks, `--collection` opt-in returns isolated doc, and unchanged incremental reindex skips 7/7 docs in `0.01s`.
-- **Real Compiled Binary MCP & CLI E2E (stdio JSON-RPC 2.0):** 7/7 passed against `MarkLens.app/Contents/MacOS/marklens` with an isolated temp `--data-dir` — `initialize`, `tools/list` (12 tools), `marklens_index_folder` (`collection` + `includeExtensions` + `excludePatterns`), `marklens_search` (`collection` + `includeContent`), `marklens_read_document` (`outlineOnly` + `heading`), `marklens_index_file` (ad-hoc) + `marklens_list_tags` (YAML + `#inline`), `resources/read`, and CLI (`status`, `search`, `list`, `tags`, `mcp-config`) sharing the same SQLite WAL DB with zero unexpected stderr.
-- **Interactive Click & Keyboard E2E (Headless Chrome DevTools Protocol):** Passed with **0 console errors / 0 exceptions** — 1-click Dark/Light theme toggle (`Alt+Click` System), direct `Cmd/Ctrl` keyboard shortcuts (`1/2/3`, `Shift+P`, `Shift+L`, `Shift+T`, `B`, `Shift+K`, `F`), pinned lazy Files explorer (drill-in, breadcrumbs, bounded expand/collapse, inline filter, `◎` locate), unified TOC & `#anchor` jump, Search sidebar (`Hybrid` / `Exact` / `Semantic`, scope dropdown, isolated & stale-model UI, debounced `<mark>` highlights, live progress + `Stop`), theme-styled Dark CodeMirror Find bar, interactive task checkboxes, Mermaid lightbox, A4 white-paper preview, and Dark UI → Light A4 PDF export.
-- **macOS arm64 Bundle:** Built release `MarkLens.app` (`38M`, `com.marklens.desktop`, stripped symbols + remapped build paths, duplicate `marklens-cli` removed on macOS), ad-hoc signed (`codesign --verify --deep --strict: OK`), `plutil -lint: OK`, `strings` audit clean of personal/client paths, live launch smoke test passed with 0 crash reports.
+- **Result Paging (`node --test tests/search-pages.test.mjs`):** 3/3 passed — page limits, results that change rank between pages, and copies of the same text.
+- **Rust Backend (`cargo test`):** 41/41 passed — Markdown-aware chunker, `.md`-only default + flexible global/per-folder Vector DB rules (`txt`, `draft*`, `Archive/**`, include/exclude globs, `*` text wildcard excluding binaries/NUL-byte blobs), legacy `Vec<String>` → `Vec<FolderRule>` migration, **legacy `fast_local_hash` → `onnx_multilingual` migration & stale doc counter**, **canonical duplicate collapse & Active-over-Archive ranking**, **isolated folder exclusion & opt-in**, **cross-process SQLite `indexing` heartbeat & `go-modcache` skip**, collections, inline `#tags`, ad-hoc files, heading outline/section slices, symlink-cycle safety, fast `mtime` skip, cancellation, `Exact` / `Semantic` / `Hybrid` search modes, **Exact matches in small folders, similarity-only Semantic order, Turkish `I/ı` matching and snippets, one-time database upgrades, query plans of the hot queries, batched cleanup and progress events**, subfolder prefix isolation & `VACUUM` compact, in-memory MCP JSON-RPC 2.0 protocol end-to-end test, CLI positional dash handling, link/wikilink resolver, and real multi-page A4 Turkish PDF generation via Chrome headless.
+- **Compiled App E2E (`MarkLens.app/Contents/MacOS/marklens`, live ONNX model, synthetic notes, temporary `--data-dir`):** 13/13 passed — MCP `initialize`, `tools/list` (12 tools), `marklens_index_folder` with collection and exclude glob, Exact Turkish phrases in any case, EN→TR Semantic query #1, copies collapsed into the active note, isolated folder excluded until requested, `marklens_read_document` outline and heading, `marklens_index_file` + tags, `resources/read`, CLI `status` / `search` / `list` / `tags` / `mcp-config`, and an unchanged reindex with progress on stderr and clean JSON on stdout. Known limit: a TR→EN Semantic query did not rank the matching note first (same in `v0.3.0`).
+- **Upgrade of an Existing `v0.3.0` Database:** The app upgraded a 0.9 GB copy in the background within about 2 s of starting; no re-index needed.
+- **Show More (browser, simulated backend):** Passed with 0 console errors — paging to the end, retry after an error, a new query while a page loads, and keeping the opened depth when results refresh.
+- **Interactive Click & Keyboard E2E (Headless Chrome DevTools Protocol, last run on `v0.3.0`):** Passed with **0 console errors / 0 exceptions** — 1-click Dark/Light theme toggle (`Alt+Click` System), direct `Cmd/Ctrl` keyboard shortcuts (`1/2/3`, `Shift+P`, `Shift+L`, `Shift+T`, `B`, `Shift+K`, `F`), pinned lazy Files explorer (drill-in, breadcrumbs, bounded expand/collapse, inline filter, `◎` locate), unified TOC & `#anchor` jump, Search sidebar (`Hybrid` / `Exact` / `Semantic`, scope dropdown, isolated & stale-model UI, debounced `<mark>` highlights, live progress + `Stop`), theme-styled Dark CodeMirror Find bar, interactive task checkboxes, Mermaid lightbox, A4 white-paper preview, and Dark UI → Light A4 PDF export.
+- **macOS arm64 Bundle:** Built release `MarkLens.app` (`38M`, `com.marklens.desktop`, stripped symbols + remapped build paths, duplicate `marklens-cli` removed on macOS), ad-hoc signed (`codesign --verify --deep --strict: OK`), `plutil -lint: OK`, `strings` audit clean of personal/client paths, live launch smoke test passed.
 
 ### Not Yet Tested / Experimental
-- **Windows (`.msi` / NSIS `.exe` + `marklens-cli.exe`):** Build script ([`scripts/build-windows.ps1`](scripts/build-windows.ps1)), console CLI/MCP helper, and `http://mdlocal.localhost` image path handling are implemented, but have **not** been compiled or runtime-tested on Windows / WebView2 yet.
-- **Linux (`.deb` / `.AppImage`):** Dockerfile ([`docker/Dockerfile.linux`](docker/Dockerfile.linux)) and helper script ([`scripts/build-linux-docker.sh`](scripts/build-linux-docker.sh)) are provided, but have **not** been built or runtime-tested on Linux / WebKitGTK yet.
-- **Local HTTP Embedding Endpoint (oMLX / Ollama):** `/v1/embeddings` client is implemented, but has **not** been tested against a live local inference server yet.
+- **Windows (`.msi` / NSIS `.exe` + `marklens-cli.exe`):** Build script ([`scripts/build-windows.ps1`](scripts/build-windows.ps1)), console CLI/MCP helper, and `http://mdlocal.localhost` image path handling are implemented, but compile in the release workflow (`v0.3.0` run), but have **not** been runtime-tested on Windows / WebView2 yet.
+- **Linux (`.deb` / `.AppImage`):** Dockerfile ([`docker/Dockerfile.linux`](docker/Dockerfile.linux)) and helper script ([`scripts/build-linux-docker.sh`](scripts/build-linux-docker.sh)) are provided, but have **not** been built or runtime-tested on Linux / WebKitGTK yet. The Linux job of the release workflow fails while linking ONNX Runtime on Ubuntu 22.04.
 - **Local HTTP Embedding Endpoint (oMLX / Ollama):** `/v1/embeddings` client is implemented, but has **not** been tested against a live local inference server yet.
 - **macOS Tier-2 `marklens-pdf` Helper:** Compiled and embedded into `MarkLens.app`, but **not** tested on a Mac without Chrome/Edge/Chromium installed.
 - **Apple Developer Notarization & Clean-System Default Association:** macOS builds are **ad-hoc signed** (not notarized); Finder/`duti` default `.md` registration has **not** been tested on a fresh machine.
-- **GitHub Actions Release Workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) has **not** yet executed a full 3-OS release run.
+- **GitHub Actions Release Workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) builds macOS and Windows, but has **not** yet completed a full 3-OS run (Linux fails, see above).
 
 ## Build from Source
 

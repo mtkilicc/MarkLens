@@ -2,12 +2,12 @@ use super::chunker::{chunk_markdown, DocChunk};
 use super::embedder::{
     cosine_similarity_bytes, floats_to_bytes, EmbedderConfig, FolderRule,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -43,6 +43,9 @@ pub struct SearchResult {
     pub semantic_score: f32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub duplicate_count: usize,
+    /// Same for all copies of a text. Only the app needs it, so it stays out of the CLI and MCP output.
+    #[serde(skip)]
+    pub content_key: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -119,6 +122,28 @@ pub struct StoreStats {
     pub config: EmbedderConfig,
 }
 
+// The model's documents are collected once and then looked up. A correlated EXISTS made SQLite walk all
+// chunks of the model for each document: over 25 s with 25,000 documents.
+const STALE_DOCUMENT_COUNT_SQL: &str = "SELECT COUNT(*) FROM documents
+     WHERE path NOT IN (SELECT doc_path FROM chunks WHERE model_id = ?1)";
+const INDEXED_MTIMES_SQL: &str = "SELECT path, mtime, content_hash FROM documents
+     WHERE path IN (SELECT doc_path FROM chunks WHERE model_id = ?1)";
+
+// `doc_path` is not indexed in the FTS table, so filtering on it reads the whole table. Rows are found by
+// rowid instead, which equals the chunk id (`align_fts_rowids` ensures it for older databases). The second
+// condition makes sure that a row of another chunk is never deleted where the two still differ.
+const DELETE_DOC_FTS_SQL: &str = "DELETE FROM chunks_fts
+     WHERE rowid IN (SELECT id FROM chunks WHERE doc_path = ?1) AND CAST(chunk_id AS INTEGER) = rowid";
+
+const CHUNK_ROW_SQL: &str = "SELECT c.doc_path, d.tags_json, d.title, d.content_hash, d.mtime,
+            c.heading, c.start_line, c.end_line, c.text
+     FROM chunks c
+     JOIN documents d ON d.path = c.doc_path
+     WHERE c.id = ?1";
+
+/// Set once the full-text rows hold `i` in place of `ı` (`fold_fts_dotless_i`).
+const FTS_DOTLESS_I_KEY: &str = "fts_dotless_i_folded";
+
 pub struct VectorStore {
     conn: Connection,
     db_path: PathBuf,
@@ -130,7 +155,7 @@ impl VectorStore {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(db_path).map_err(|e| format!("SQLite open failed: {e}"))?;
-        let store = Self {
+        let mut store = Self {
             conn,
             db_path: db_path.to_path_buf(),
         };
@@ -138,7 +163,110 @@ impl VectorStore {
         Ok(store)
     }
 
-    fn init_schema(&self) -> Result<(), String> {
+    /// Second, read-only connection to a database that `open` has already set up. In WAL mode it
+    /// never waits for the connection that writes, so status reads stay fast while indexing.
+    pub fn open_reader(db_path: &Path) -> Result<Self, String> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("SQLite open failed: {e}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn,
+            db_path: db_path.to_path_buf(),
+        })
+    }
+
+    /// One-time upgrades for databases made by older versions; does nothing once they are done.
+    /// Each reads a whole table (seconds on a large database), so keep this off the UI thread.
+    pub fn optimize_schema(&mut self) -> Result<(), String> {
+        self.ensure_model_index()?;
+        self.align_fts_rowids()?;
+        self.fold_fts_dotless_i()
+    }
+
+    /// The tokenizer lowercases `I` and `İ` to `i` but keeps `ı`, so "SIZMA" and "sızma" were different
+    /// words. Only the full-text copy is changed; `chunks` keeps the original text.
+    fn fold_fts_dotless_i(&mut self) -> Result<(), String> {
+        if self.get_setting(FTS_DOTLESS_I_KEY).is_some() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE chunks_fts SET heading = replace(heading, 'ı', 'i'), text = replace(text, 'ı', 'i')
+             WHERE instr(heading, 'ı') > 0 OR instr(text, 'ı') > 0",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+            [FTS_DOTLESS_I_KEY],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Full-text rows are deleted by rowid, so it has to equal the chunk id.
+    fn align_fts_rowids(&mut self) -> Result<(), String> {
+        const DONE_KEY: &str = "fts_rowid_aligned";
+        if self.get_setting(DONE_KEY).is_some() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let removed = tx
+            .execute(
+                "DELETE FROM chunks_fts WHERE rowid IN (
+                     SELECT rowid FROM chunks_fts WHERE CAST(chunk_id AS INTEGER) <> rowid)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        if removed > 0 {
+            tx.execute(
+                "INSERT INTO chunks_fts(rowid, chunk_id, doc_path, heading, text)
+                 SELECT id, id, doc_path, heading, text FROM chunks
+                 WHERE id NOT IN (SELECT rowid FROM chunks_fts)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+            [DONE_KEY],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Replace the single-column model index with one that also covers `doc_path`, so finding a model's
+    /// documents never reads the chunk rows themselves.
+    fn ensure_model_index(&self) -> Result<(), String> {
+        let has_index = |name: &str| -> Result<bool, String> {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    [name],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+        };
+        if !has_index("idx_chunks_model_doc")? {
+            self.conn
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_chunks_model_doc ON chunks(model_id, doc_path);",
+                )
+                .map_err(|e| format!("SQLite index creation failed: {e}"))?;
+        }
+        if has_index("idx_chunks_model")? {
+            self.conn
+                .execute_batch("DROP INDEX IF EXISTS idx_chunks_model;")
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn init_schema(&mut self) -> Result<(), String> {
         self.conn
             .execute_batch(
                 "
@@ -175,7 +303,7 @@ impl VectorStore {
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_path);
-                CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(model_id);
+                CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                     chunk_id UNINDEXED,
@@ -186,7 +314,16 @@ impl VectorStore {
                 );
                 ",
             )
-            .map_err(|e| format!("SQLite schema init failed: {e}"))
+            .map_err(|e| format!("SQLite schema init failed: {e}"))?;
+        // Instant while there are no chunks; a filled database gets this later, off the UI thread.
+        let has_chunks: bool = self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM chunks)", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if !has_chunks {
+            self.optimize_schema()?;
+        }
+        Ok(())
     }
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
@@ -340,7 +477,7 @@ impl VectorStore {
             .query_row(
                 "SELECT d.path FROM documents d
                  WHERE d.content_hash = ?1
-                   AND EXISTS (SELECT 1 FROM chunks c WHERE c.doc_path = d.path AND c.model_id = ?2)
+                   AND EXISTS (SELECT 1 FROM chunks c WHERE c.doc_path = d.path AND +c.model_id = ?2)
                  LIMIT 1",
                 params![content_hash, model_id],
                 |r| r.get(0),
@@ -369,18 +506,47 @@ impl VectorStore {
         }
     }
 
-    pub fn prune_stale_model_chunks(&mut self, active_model_id: &str) -> Result<usize, String> {
-        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM chunks_fts WHERE CAST(chunk_id AS INTEGER) IN (SELECT id FROM chunks WHERE model_id != ?1)",
-            [active_model_id],
-        )
-        .map_err(|e| e.to_string())?;
-        let deleted = tx
-            .execute("DELETE FROM chunks WHERE model_id != ?1", [active_model_id])
+    /// Delete up to `limit` chunks that belong to another model. Returns how many were deleted, so the
+    /// caller can release the store between batches; 0 means none are left.
+    pub fn prune_stale_model_chunks(&mut self, active_model_id: &str, limit: usize) -> Result<usize, String> {
+        let stale_model: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT model_id FROM chunks WHERE model_id < ?1
+                 UNION ALL SELECT model_id FROM chunks WHERE model_id > ?1 LIMIT 1",
+                [active_model_id],
+                |r| r.get(0),
+            )
+            .optional()
             .map_err(|e| e.to_string())?;
+        let Some(stale_model) = stale_model else {
+            return Ok(0);
+        };
+        let ids: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM chunks WHERE model_id = ?1 LIMIT ?2")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![stale_model, limit as i64], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut del_fts = tx
+                .prepare("DELETE FROM chunks_fts WHERE rowid = ?1 AND CAST(chunk_id AS INTEGER) = rowid")
+                .map_err(|e| e.to_string())?;
+            let mut del_chunk = tx
+                .prepare("DELETE FROM chunks WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for id in &ids {
+                del_fts.execute([id]).map_err(|e| e.to_string())?;
+                del_chunk.execute([id]).map_err(|e| e.to_string())?;
+            }
+        }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(deleted)
+        Ok(ids.len())
     }
 
     pub fn stats(&self) -> StoreStats {
@@ -397,8 +563,7 @@ impl VectorStore {
         let stale_doc_count: usize = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM documents d
-                 WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.doc_path = d.path AND c.model_id = ?1)",
+                STALE_DOCUMENT_COUNT_SQL,
                 [&active_model],
                 |r| r.get::<_, i64>(0),
             )
@@ -482,8 +647,8 @@ impl VectorStore {
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_string());
 
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        // Remove previous chunks from FTS + chunks table
-        tx.execute("DELETE FROM chunks_fts WHERE doc_path = ?1", [path])
+        // Remove previous chunks from FTS + chunks table (FTS first: it looks the ids up in chunks)
+        tx.execute(DELETE_DOC_FTS_SQL, [path])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM chunks WHERE doc_path = ?1", [path])
             .map_err(|e| e.to_string())?;
@@ -521,8 +686,8 @@ impl VectorStore {
             .map_err(|e| e.to_string())?;
             let cid = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO chunks_fts(chunk_id, doc_path, heading, text) VALUES (?1, ?2, ?3, ?4)",
-                params![cid, path, chunk.heading, chunk.text],
+                "INSERT INTO chunks_fts(rowid, chunk_id, doc_path, heading, text) VALUES (?1, ?1, ?2, ?3, ?4)",
+                params![cid, path, fold_dotless_i(&chunk.heading), fold_dotless_i(&chunk.text)],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -530,69 +695,50 @@ impl VectorStore {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    pub fn prune_missing_documents(&mut self, valid_paths: &HashSet<String>) -> Result<usize, String> {
+    pub fn document_paths(&self) -> Result<Vec<String>, String> {
         let mut stmt = self
             .conn
             .prepare("SELECT path FROM documents")
             .map_err(|e| e.to_string())?;
-        let existing: Vec<String> = stmt
+        let rows = stmt
             .query_map([], |r| r.get(0))
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(stmt);
-
-        let mut removed = 0usize;
-        for p in existing {
-            if !valid_paths.contains(&p) {
-                self.remove_document(&p)?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     pub fn remove_document(&mut self, path: &str) -> Result<(), String> {
+        self.remove_documents(std::slice::from_ref(&path))
+    }
+
+    /// Remove the documents in one transaction.
+    pub fn remove_documents<S: AsRef<str>>(&mut self, paths: &[S]) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM chunks_fts WHERE doc_path = ?1", [path])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM documents WHERE path = ?1", [path])
-            .map_err(|e| e.to_string())?;
+        {
+            let mut del_fts = tx.prepare(DELETE_DOC_FTS_SQL).map_err(|e| e.to_string())?;
+            let mut del_doc = tx
+                .prepare("DELETE FROM documents WHERE path = ?1")
+                .map_err(|e| e.to_string())?;
+            for path in paths {
+                del_fts.execute([path.as_ref()]).map_err(|e| e.to_string())?;
+                del_doc.execute([path.as_ref()]).map_err(|e| e.to_string())?;
+            }
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn remove_documents_under_prefix(&mut self, prefix: &str) -> Result<usize, String> {
         let norm_prefix = prefix.trim_end_matches(['/', '\\']);
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path FROM documents")
-            .map_err(|e| e.to_string())?;
-        let existing: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(stmt);
-
-        let mut removed = 0usize;
-        for p in existing {
-            if path_matches_prefix(&p, norm_prefix) {
-                self.remove_document(&p)?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
+        let mut under = self.document_paths()?;
+        under.retain(|p| path_matches_prefix(p, norm_prefix));
+        self.remove_documents(&under)?;
+        Ok(under.len())
     }
 
     /// Preload `(mtime, content_hash)` for all documents already indexed with `model_id`
     /// so incremental reindex can skip unchanged files without reading them from disk.
     pub fn get_indexed_mtimes(&self, model_id: &str) -> HashMap<String, (i64, String)> {
         let mut out = HashMap::new();
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT d.path, d.mtime, d.content_hash
-             FROM documents d
-             WHERE EXISTS (SELECT 1 FROM chunks c WHERE c.doc_path = d.path AND c.model_id = ?1)",
-        ) else {
+        let Ok(mut stmt) = self.conn.prepare(INDEXED_MTIMES_SQL) else {
             return out;
         };
         if let Ok(rows) = stmt.query_map([model_id], |r| {
@@ -656,6 +802,13 @@ impl VectorStore {
             }
         }
         let pool = (top_k.max(1) * 8).max(80);
+        let scope = DocScope::new(filter, allowed_prefixes, excluded_prefixes);
+        // Until an older database is upgraded, its full-text rows still hold `ı`.
+        let fts_input = if self.get_setting(FTS_DOTLESS_I_KEY).is_some() {
+            fold_dotless_i(query)
+        } else {
+            query.to_string()
+        };
 
         let mut chunk_meta: HashMap<i64, ChunkRow> = HashMap::new();
         let mut scores: HashMap<i64, f32> = HashMap::new();
@@ -663,9 +816,9 @@ impl VectorStore {
 
         // 1. Exact mode: instant FTS5 AND / quoted-phrase query (skips vector scan completely)
         if filter.mode == SearchMode::Exact {
-            let fts_exact = build_fts_exact_query(query);
+            let fts_exact = build_fts_exact_query(&fts_input);
             if !fts_exact.is_empty() {
-                let exact_hits = self.run_fts_query(&fts_exact, filter, allowed_prefixes, excluded_prefixes, pool);
+                let exact_hits = self.run_fts_query(&fts_exact, &scope, pool);
                 for (rank, (id, bm25_score, chunk)) in exact_hits.into_iter().enumerate() {
                     if rank >= pool {
                         break;
@@ -676,55 +829,61 @@ impl VectorStore {
                 }
             }
         } else {
-            // 2. Zero-alloc vector similarity scan (used by Semantic and Hybrid)
-            let mut vec_hits: Vec<(i64, f32, ChunkRow)> = Vec::new();
+            // 2. Vector similarity scan (used by Semantic and Hybrid). Only the best `pool` ids are kept
+            //    while scanning; chunk texts are read afterwards, for those ids alone.
+            let mut best: Vec<(i64, f32)> = Vec::with_capacity(pool * 2);
+            let by_score = |a: &(i64, f32), b: &(i64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
             if !query_vec.is_empty() {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT c.id, c.doc_path, d.title, d.tags_json, d.content_hash, d.mtime,
-                                c.heading, c.start_line, c.end_line, c.text, c.embedding
+                        "SELECT c.id, c.doc_path, d.tags_json, c.embedding
                          FROM chunks c
                          JOIN documents d ON d.path = c.doc_path
                          WHERE c.model_id = ?1",
                     )
                     .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map([model_id], |r| {
-                        let id: i64 = r.get(0)?;
-                        let doc_path: String = r.get(1)?;
-                        let tags_json: String = r.get(3)?;
-                        let blob: Vec<u8> = r.get(10)?;
-                        Ok((
-                            id,
-                            ChunkRow {
-                                doc_path,
-                                title: r.get(2)?,
-                                tags: parse_tags_json(&tags_json),
-                                content_hash: r.get(4)?,
-                                mtime: r.get(5)?,
-                                heading: r.get(6)?,
-                                start_line: r.get::<_, i64>(7)? as usize,
-                                end_line: r.get::<_, i64>(8)? as usize,
-                                text: r.get(9)?,
-                            },
-                            blob,
-                        ))
-                    })
-                    .map_err(|e| e.to_string())?;
-
-                for row in rows.flatten() {
-                    let (id, chunk, blob) = row;
-                    if !matches_doc_filter(&chunk.doc_path, &chunk.tags, filter, allowed_prefixes, excluded_prefixes) {
+                let mut rows = stmt.query([model_id]).map_err(|e| e.to_string())?;
+                while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                    let (Ok(id), Ok(doc_path), Ok(tags_json)) =
+                        (r.get::<_, i64>(0), r.get::<_, String>(1), r.get::<_, String>(2))
+                    else {
+                        continue;
+                    };
+                    let tags = parse_tags_json(&tags_json);
+                    if !scope.matches(&doc_path, &tags) {
                         continue;
                     }
-                    let sim = cosine_similarity_bytes(query_vec, &blob);
+                    let Some(blob) = r.get_ref(3).ok().and_then(|v| v.as_blob().ok()) else {
+                        continue;
+                    };
+                    let sim = cosine_similarity_bytes(query_vec, blob);
                     if sim > 0.02 {
-                        vec_hits.push((id, sim, chunk));
+                        best.push((id, sim));
+                        if best.len() >= pool * 2 {
+                            best.sort_unstable_by(by_score);
+                            best.truncate(pool);
+                        }
                     }
                 }
             }
-            vec_hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            best.sort_unstable_by(by_score);
+            best.truncate(pool);
+
+            let mut vec_hits: Vec<(i64, f32, ChunkRow)> = Vec::with_capacity(best.len());
+            if !best.is_empty() {
+                let mut stmt = self.conn.prepare(CHUNK_ROW_SQL).map_err(|e| e.to_string())?;
+                for (id, sim) in best {
+                    let row = stmt
+                        .query_row([id], |r| ChunkRow::read(r, |_, _| true))
+                        .optional()
+                        .map_err(|e| e.to_string())?
+                        .flatten();
+                    if let Some(row) = row {
+                        vec_hits.push((id, sim, row));
+                    }
+                }
+            }
 
             if filter.mode == SearchMode::Semantic {
                 for (id, sim, row) in vec_hits.into_iter().take(pool) {
@@ -743,18 +902,18 @@ impl VectorStore {
                     chunk_meta.insert(id, row);
                 }
 
-                let fts_exact = build_fts_exact_query(query);
+                let fts_exact = build_fts_exact_query(&fts_input);
                 if !fts_exact.is_empty() {
-                    let exact_hits = self.run_fts_query(&fts_exact, filter, allowed_prefixes, excluded_prefixes, pool);
+                    let exact_hits = self.run_fts_query(&fts_exact, &scope, pool);
                     for (rank, (id, _, chunk)) in exact_hits.into_iter().take(pool).enumerate() {
                         *scores.entry(id).or_insert(0.0) += 1.4 / (k_rrf + (rank as f32) + 1.0);
                         chunk_meta.entry(id).or_insert(chunk);
                     }
                 }
 
-                let fts_or = build_fts_query(query);
+                let fts_or = build_fts_query(&fts_input);
                 if !fts_or.is_empty() && fts_or != fts_exact {
-                    let or_hits = self.run_fts_query(&fts_or, filter, allowed_prefixes, excluded_prefixes, pool);
+                    let or_hits = self.run_fts_query(&fts_or, &scope, pool);
                     for (rank, (id, _, chunk)) in or_hits.into_iter().take(pool).enumerate() {
                         *scores.entry(id).or_insert(0.0) += 0.45 / (k_rrf + (rank as f32) + 1.0);
                         chunk_meta.entry(id).or_insert(chunk);
@@ -763,7 +922,10 @@ impl VectorStore {
             }
         }
 
-        // 3. Apply archive demotion (unless explicitly scoped into archive) & recency tie-breaker
+        // 3. Apply archive demotion (unless explicitly scoped into archive) & recency boost.
+        //    Semantic mode ranks by similarity alone: its best candidates are often within 0.02 of each
+        //    other, so either factor would reorder the whole list. There they only break ties.
+        let adjust_scores = filter.mode != SearchMode::Semantic;
         let explicit_archive = filter.folder.as_deref().map(is_archive_path).unwrap_or(false);
         let (min_mtime, max_mtime) = chunk_meta.values().fold((i64::MAX, i64::MIN), |(mn, mx), r| {
             (mn.min(r.mtime), mx.max(r.mtime))
@@ -789,10 +951,10 @@ impl VectorStore {
             if let Some(row) = chunk_meta.remove(&id) {
                 let is_arch = is_archive_path(&row.doc_path);
                 let mut adj = raw_score;
-                if !explicit_archive && is_arch {
+                if adjust_scores && !explicit_archive && is_arch {
                     adj *= 0.82;
                 }
-                if mtime_span > 0.0 {
+                if adjust_scores && mtime_span > 0.0 {
                     let norm = ((row.mtime - min_mtime) as f32 / mtime_span).clamp(0.0, 1.0);
                     adj *= 1.0 + 0.04 * norm;
                 }
@@ -810,12 +972,16 @@ impl VectorStore {
             }
         }
 
-        // 4. Deduplicate identical files (content_hash) and identical chunk text (chunk_fp).
+        // 4. Deduplicate identical files (content_hash + line range) and identical chunk text (chunk_fp).
+        //    The line range keeps different sections of one document as separate results.
         //    Winner prefers non-archive > newest mtime > highest score > shortest path.
         let mut group_idx: HashMap<String, usize> = HashMap::new();
         let mut groups: Vec<(Candidate, f32, HashSet<String>)> = Vec::new();
         for cand in candidates {
-            let hash_key = format!("h:{}", cand.row.content_hash);
+            let hash_key = format!(
+                "h:{}:{}-{}",
+                cand.row.content_hash, cand.row.start_line, cand.row.end_line
+            );
             let fp_key = format!("c:{}", cand.chunk_fp);
             let existing = group_idx
                 .get(&fp_key)
@@ -871,19 +1037,24 @@ impl VectorStore {
             .map(|(mut c, best_raw, paths)| {
                 let dup_count = paths.len().saturating_sub(1);
                 let mut final_score = best_raw;
-                if !explicit_archive && c.is_archive {
+                if adjust_scores && !explicit_archive && c.is_archive {
                     final_score *= 0.82;
                 }
-                if mtime_span > 0.0 {
+                if adjust_scores && mtime_span > 0.0 {
                     let norm = ((c.row.mtime - min_mtime) as f32 / mtime_span).clamp(0.0, 1.0);
                     final_score *= 1.0 + 0.04 * norm;
                 }
                 c.score = final_score;
-                let _ = c.id;
                 (c, dup_count)
             })
             .collect();
-        deduped.sort_by(|a, b| b.0.score.partial_cmp(&a.0.score).unwrap_or(std::cmp::Ordering::Equal));
+        deduped.sort_by(|(a, _), (b, _)| {
+            b.score
+                .total_cmp(&a.score)
+                .then(a.is_archive.cmp(&b.is_archive))
+                .then(b.row.mtime.cmp(&a.row.mtime))
+                .then(a.id.cmp(&b.id))
+        });
 
         // 5. Enforce per-document diversity (max 2 chunks per doc while filling top_k)
         let mut selected: Vec<(Candidate, usize)> = Vec::with_capacity(top_k);
@@ -932,55 +1103,33 @@ impl VectorStore {
                 score: cand.score,
                 semantic_score: cand.sem,
                 duplicate_count,
+                content_key: cand.chunk_fp,
             });
         }
         Ok(out)
     }
 
-    fn run_fts_query(
-        &self,
-        fts_query: &str,
-        filter: &SearchFilter,
-        allowed_prefixes: Option<&[String]>,
-        excluded_prefixes: &[String],
-        limit: usize,
-    ) -> Vec<(i64, f64, ChunkRow)> {
+    /// The best `limit` full-text matches inside `scope`. Matches are read in rank order until enough of
+    /// them are in scope; limiting before that check would lose a small folder's matches.
+    fn run_fts_query(&self, fts_query: &str, scope: &DocScope, limit: usize) -> Vec<(i64, f64, ChunkRow)> {
         let mut out = Vec::new();
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT CAST(f.chunk_id AS INTEGER), bm25(chunks_fts) AS rank_score,
-                    c.doc_path, d.title, d.tags_json, d.content_hash, d.mtime,
-                    c.heading, c.start_line, c.end_line, c.text
-             FROM chunks_fts f
-             JOIN chunks c ON c.id = CAST(f.chunk_id AS INTEGER)
-             JOIN documents d ON d.path = c.doc_path
-             WHERE chunks_fts MATCH ?1
-             ORDER BY rank_score
-             LIMIT ?2",
+        let (Ok(mut ranked), Ok(mut chunk)) = (
+            self.conn.prepare(
+                "SELECT CAST(chunk_id AS INTEGER), rank FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY rank",
+            ),
+            self.conn.prepare(CHUNK_ROW_SQL),
         ) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], |r| {
-            let doc_path: String = r.get(2)?;
-            let tags_json: String = r.get(4)?;
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, f64>(1)?,
-                ChunkRow {
-                    doc_path,
-                    title: r.get(3)?,
-                    tags: parse_tags_json(&tags_json),
-                    content_hash: r.get(5)?,
-                    mtime: r.get(6)?,
-                    heading: r.get(7)?,
-                    start_line: r.get::<_, i64>(8)? as usize,
-                    end_line: r.get::<_, i64>(9)? as usize,
-                    text: r.get(10)?,
-                },
-            ))
-        }) {
-            for (id, bm25, chunk) in rows.flatten() {
-                if matches_doc_filter(&chunk.doc_path, &chunk.tags, filter, allowed_prefixes, excluded_prefixes) {
-                    out.push((id, bm25, chunk));
+        let Ok(rows) = ranked.query_map([fts_query], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))) else {
+            return out;
+        };
+        for (id, bm25) in rows.flatten() {
+            let row = chunk.query_row([id], |r| ChunkRow::read(r, |path, tags| scope.matches(path, tags)));
+            if let Ok(Some(row)) = row {
+                out.push((id, bm25, row));
+                if out.len() >= limit {
+                    break;
                 }
             }
         }
@@ -1020,6 +1169,7 @@ impl VectorStore {
                 return Ok(Vec::new());
             }
         }
+        let scope = DocScope::new(filter, allowed_prefixes, excluded_prefixes);
         // Lookup active doc content_hash so identical duplicates are excluded from Related
         let active_hash: Option<String> = if !active_path.is_empty() {
             self.conn
@@ -1098,7 +1248,7 @@ impl VectorStore {
                     continue;
                 }
                 let tags = parse_tags_json(&tags_json);
-                if !matches_doc_filter(&p, &tags, filter, allowed_prefixes, excluded_prefixes) {
+                if !scope.matches(&p, &tags) {
                     continue;
                 }
                 let sim = cosine_similarity_bytes(&query_vec, &blob);
@@ -1169,6 +1319,7 @@ impl VectorStore {
                 return Ok(Vec::new());
             }
         }
+        let scope = DocScope::new(filter, allowed_prefixes, excluded_prefixes);
         let q_lower = query_substr
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
@@ -1200,7 +1351,7 @@ impl VectorStore {
         for row in rows.flatten() {
             let (path, title, tags_json, mtime, indexed_at, chunk_count) = row;
             let tags = parse_tags_json(&tags_json);
-            if !matches_doc_filter(&path, &tags, filter, allowed_prefixes, excluded_prefixes) {
+            if !scope.matches(&path, &tags) {
                 continue;
             }
             if let Some(ref ql) = q_lower {
@@ -1239,6 +1390,7 @@ impl VectorStore {
                 return Ok(Vec::new());
             }
         }
+        let scope = DocScope::new(filter, allowed_prefixes, excluded_prefixes);
         let mut stmt = self
             .conn
             .prepare("SELECT path, tags_json FROM documents")
@@ -1252,7 +1404,7 @@ impl VectorStore {
         for row in rows.flatten() {
             let (path, tags_json) = row;
             let tags = parse_tags_json(&tags_json);
-            if !matches_doc_filter(&path, &tags, filter, allowed_prefixes, excluded_prefixes) {
+            if !scope.matches(&path, &tags) {
                 continue;
             }
             let mut seen_in_doc = HashSet::new();
@@ -1295,6 +1447,32 @@ struct ChunkRow {
     start_line: usize,
     end_line: usize,
     text: String,
+}
+
+impl ChunkRow {
+    /// Read a `CHUNK_ROW_SQL` row, or `None` when `keep(path, tags)` rejects it. The text comes last, so
+    /// it is not loaded for rejected rows.
+    fn read(
+        r: &rusqlite::Row,
+        keep: impl Fn(&str, &[String]) -> bool,
+    ) -> rusqlite::Result<Option<Self>> {
+        let doc_path: String = r.get(0)?;
+        let tags = parse_tags_json(&r.get::<_, String>(1)?);
+        if !keep(&doc_path, &tags) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            doc_path,
+            tags,
+            title: r.get(2)?,
+            content_hash: r.get(3)?,
+            mtime: r.get(4)?,
+            heading: r.get(5)?,
+            start_line: r.get::<_, i64>(6)? as usize,
+            end_line: r.get::<_, i64>(7)? as usize,
+            text: r.get(8)?,
+        }))
+    }
 }
 
 const ARCHIVE_SEGMENTS: &[&str] = &[
@@ -1347,52 +1525,72 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     norm_p == norm_pref || norm_p.starts_with(&format!("{norm_pref}/"))
 }
 
-fn matches_doc_filter(
-    doc_path: &str,
-    tags: &[String],
-    filter: &SearchFilter,
-    allowed_prefixes: Option<&[String]>,
-    excluded_prefixes: &[String],
-) -> bool {
-    if excluded_prefixes.iter().any(|pref| path_matches_prefix(doc_path, pref)) {
-        return false;
-    }
-    if let Some(prefixes) = allowed_prefixes {
-        if !prefixes.iter().any(|pref| path_matches_prefix(doc_path, pref)) {
-            return false;
-        }
-    }
-    if let Some(ref folder) = filter.folder {
-        let f = folder.trim();
-        if !f.is_empty() {
+/// Which documents a search may return. Built once per search, because resolving the folder asks the
+/// file system and `matches` runs for every candidate.
+struct DocScope<'a> {
+    allowed_prefixes: Option<&'a [String]>,
+    excluded_prefixes: &'a [String],
+    /// The folder as given and with symlinks resolved.
+    folder: Option<[String; 2]>,
+    extension: Option<String>,
+    tag: Option<String>,
+}
+
+impl<'a> DocScope<'a> {
+    fn new(
+        filter: &SearchFilter,
+        allowed_prefixes: Option<&'a [String]>,
+        excluded_prefixes: &'a [String],
+    ) -> Self {
+        let folder = filter.folder.as_deref().map(str::trim).filter(|f| !f.is_empty()).map(|f| {
             let canon = std::fs::canonicalize(f)
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| f.to_string());
-            if !path_matches_prefix(doc_path, f) && !path_matches_prefix(doc_path, &canon) {
-                return false;
-            }
+            [f.to_string(), canon]
+        });
+        let extension = filter
+            .extension
+            .as_deref()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty());
+        let tag = filter
+            .tag
+            .as_deref()
+            .map(|t| t.trim().trim_start_matches('#').to_lowercase())
+            .filter(|t| !t.is_empty());
+        Self {
+            allowed_prefixes,
+            excluded_prefixes,
+            folder,
+            extension,
+            tag,
         }
     }
-    if let Some(ref ext) = filter.extension {
-        let want = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-        if !want.is_empty() {
+
+    fn matches(&self, doc_path: &str, tags: &[String]) -> bool {
+        let inside = |prefix: &String| path_matches_prefix(doc_path, prefix);
+        if self.excluded_prefixes.iter().any(inside) {
+            return false;
+        }
+        if self.allowed_prefixes.is_some_and(|prefixes| !prefixes.iter().any(inside)) {
+            return false;
+        }
+        if self.folder.as_ref().is_some_and(|folder| !folder.iter().any(inside)) {
+            return false;
+        }
+        if let Some(want) = &self.extension {
             let got = Path::new(doc_path)
                 .extension()
                 .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if got != want {
+                .unwrap_or("");
+            if !got.eq_ignore_ascii_case(want) {
                 return false;
             }
         }
+        self.tag
+            .as_ref()
+            .map_or(true, |want| tags.iter().any(|t| t.to_lowercase() == *want))
     }
-    if let Some(ref tag) = filter.tag {
-        let want = tag.trim().trim_start_matches('#').to_lowercase();
-        if !want.is_empty() && !tags.iter().any(|t| t.to_lowercase() == want) {
-            return false;
-        }
-    }
-    true
 }
 
 pub fn sha256_hex(s: &str) -> String {
@@ -1413,26 +1611,53 @@ const FTS_STOPWORDS: &[&str] = &[
     "are", "is", "from", "that", "this",
 ];
 
-fn build_fts_query(raw: &str) -> String {
-    let all: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.chars().count() >= 2)
-        .map(|t| t.to_string())
-        .collect();
-    let substantive: Vec<String> = all
-        .iter()
-        .filter(|t| !FTS_STOPWORDS.contains(&t.to_lowercase().as_str()))
-        .cloned()
-        .collect();
-    let chosen = if substantive.is_empty() { all } else { substantive };
-    let tokens: Vec<String> = chosen
-        .into_iter()
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect();
-    tokens.join(" OR ")
+fn fold_dotless_i(text: &str) -> String {
+    text.replace('ı', "i")
 }
 
-/// Exact FTS5 query preserving `"quoted phrases"` and requiring ALL terms via `AND`.
+/// Lowercase one character to exactly one character, so positions in the folded text stay those of the
+/// original. (`str::to_lowercase` turns `İ` into two.) All forms of the Turkish i become `i`.
+fn fold_char(c: char) -> char {
+    match c {
+        'I' | 'İ' | 'ı' => 'i',
+        _ => {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(l), None) => l,
+                _ => c,
+            }
+        }
+    }
+}
+
+fn is_stopword(word: &str) -> bool {
+    FTS_STOPWORDS
+        .iter()
+        .any(|s| s.chars().map(fold_char).eq(word.chars().map(fold_char)))
+}
+
+/// The words of a query without stopwords, or all of them if nothing else is left.
+fn query_words(raw: &str) -> Vec<&str> {
+    let all: Vec<&str> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    let substantive: Vec<&str> = all.iter().copied().filter(|t| !is_stopword(t)).collect();
+    if substantive.is_empty() {
+        all
+    } else {
+        substantive
+    }
+}
+
+fn build_fts_query(raw: &str) -> String {
+    query_words(raw)
+        .into_iter()
+        .map(|t| format!("\"{t}\"*"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 fn build_fts_exact_query(raw: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut rest = raw.trim();
@@ -1461,33 +1686,27 @@ fn build_fts_exact_query(raw: &str) -> String {
     parts.join(" AND ")
 }
 
+/// Up to `SNIPPET_CHARS` characters of the chunk, starting shortly before the first query word it has.
 fn make_snippet(text: &str, query: &str) -> String {
+    const SNIPPET_CHARS: usize = 180;
+    const LEAD_CHARS: usize = 50;
     let body = text
         .split_once('\n')
         .map(|(_, rest)| rest)
         .unwrap_or(text)
         .replace('\n', " ");
-    let clean = body.trim();
-    if clean.chars().count() <= 180 {
-        return clean.to_string();
+    let clean: Vec<char> = body.trim().chars().collect();
+    if clean.len() <= SNIPPET_CHARS {
+        return clean.into_iter().collect();
     }
-    let q_first = query
-        .to_lowercase()
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    if !q_first.is_empty() {
-        let lower = clean.to_lowercase();
-        if let Some(byte_pos) = lower.find(&q_first) {
-            let char_pos = clean[..byte_pos].chars().count();
-            let start = char_pos.saturating_sub(50);
-            let slice: String = clean.chars().skip(start).take(180).collect();
-            return format!("{}{slice}…", if start > 0 { "…" } else { "" });
-        }
-    }
-    let slice: String = clean.chars().take(180).collect();
-    format!("{slice}…")
+    let folded: Vec<char> = clean.iter().map(|&c| fold_char(c)).collect();
+    let hit = query_words(query).into_iter().find_map(|word| {
+        let word: Vec<char> = word.chars().map(fold_char).collect();
+        folded.windows(word.len()).position(|w| w == word)
+    });
+    let start = hit.unwrap_or(0).saturating_sub(LEAD_CHARS);
+    let slice: String = clean.iter().skip(start).take(SNIPPET_CHARS).collect();
+    format!("{}{slice}…", if start > 0 { "…" } else { "" })
 }
 
 #[cfg(test)]
@@ -1739,11 +1958,70 @@ mod tests {
         assert_eq!(hits[0].path, "/tmp/ws/Active/decision.md");
         assert_eq!(hits[0].duplicate_count, 2);
 
+        // Whichever copy is shown, the app recognizes it as the same result.
+        let archive_only = SearchFilter { folder: Some("/tmp/ws/Archive".to_string()), ..Default::default() };
+        let copy = store
+            .hybrid_search_filtered("concurrency single binary", &qvec, model_id, 5, &archive_only, None, &[])
+            .unwrap();
+        assert_ne!(copy[0].path, hits[0].path);
+        assert_eq!(copy[0].content_key, hits[0].content_key);
+
         // Related documents also hide duplicates of the active doc
         let rel = store
             .related_documents_filtered("/tmp/ws/Active/decision.md", None, model_id, 5, &SearchFilter::default(), None, &[])
             .unwrap();
         assert!(rel.is_empty());
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn dedup_keeps_distinct_sections_of_one_document() {
+        let tmp_db = std::env::temp_dir().join("marklens-dedup-sections-unit.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let mut store = VectorStore::open(&tmp_db).unwrap();
+        let model_id = "onnx-multilingual-e5-small-384";
+        let multi = "# Gateway\n\n## Scope\nThe gateway checks scope first.\n\n## Rate\nThe gateway enforces a rate limit.\n\n## Vault\nThe gateway injects vault identities.";
+        let other = "# Notes\nThe gateway is mentioned here too.";
+        for (p, mtime, raw) in [
+            ("/tmp/ws/docs/gateway.md", 200i64, multi),
+            ("/tmp/ws/Archive/gateway.md", 100i64, multi),
+            ("/tmp/ws/docs/notes.md", 200i64, other),
+        ] {
+            let (hash, title, tags, chunks) = VectorStore::prepare_document_chunks(raw, Path::new(p));
+            let vecs: Vec<Vec<f32>> = chunks.iter().map(|c| l2_normalize(fast_local_hash_embed(&c.text))).collect();
+            store.upsert_document(p, mtime, &hash, &title, &tags, &chunks, &vecs, model_id).unwrap();
+        }
+        let qvec = l2_normalize(fast_local_hash_embed("gateway"));
+        for mode in [SearchMode::Hybrid, SearchMode::Exact, SearchMode::Semantic] {
+            let filter = SearchFilter { mode, ..Default::default() };
+            let search = |top_k: usize| {
+                store
+                    .hybrid_search_filtered("gateway", &qvec, model_id, top_k, &filter, None, &[])
+                    .unwrap()
+            };
+
+            // Every section is its own result, and the archived copy still collapses into the active one.
+            let hits = search(10);
+            let mut sections: Vec<&str> = hits
+                .iter()
+                .filter(|h| h.path == "/tmp/ws/docs/gateway.md")
+                .map(|h| h.heading.as_str())
+                .collect();
+            sections.sort_unstable();
+            sections.dedup();
+            assert!(["Rate", "Scope", "Vault"].iter().all(|s| sections.contains(s)), "{sections:?}");
+            assert!(hits.iter().all(|h| h.path != "/tmp/ws/Archive/gateway.md"));
+            assert!(hits
+                .iter()
+                .filter(|h| h.path == "/tmp/ws/docs/gateway.md")
+                .all(|h| h.duplicate_count == 1));
+
+            // At most two sections per document while other documents can still fill top_k.
+            let top = search(3);
+            assert_eq!(top.len(), 3);
+            assert_eq!(top.iter().filter(|h| h.path == "/tmp/ws/docs/gateway.md").count(), 2);
+        }
 
         let _ = std::fs::remove_file(&tmp_db);
     }
@@ -1770,6 +2048,258 @@ mod tests {
         assert_eq!(st.stale_document_count, 1);
         assert_eq!(st.unique_document_count, 1);
 
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    fn add_doc(store: &mut VectorStore, path: &str, raw: &str, model_id: &str) {
+        let (hash, title, tags, chunks) = VectorStore::prepare_document_chunks(raw, Path::new(path));
+        let vecs: Vec<Vec<f32>> = chunks.iter().map(|c| l2_normalize(fast_local_hash_embed(&c.text))).collect();
+        store.upsert_document(path, 1, &hash, &title, &tags, &chunks, &vecs, model_id).unwrap();
+    }
+
+    fn count(store: &VectorStore, sql: &str) -> i64 {
+        store.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn plan(store: &VectorStore, sql: &str) -> String {
+        let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map(["x"], |r| r.get::<_, String>(3)).unwrap();
+        rows.flatten().collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn hot_queries_do_not_scan_chunks_or_the_fts_table() {
+        let tmp_db = std::env::temp_dir().join("marklens-query-plans.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let store = VectorStore::open(&tmp_db).unwrap();
+        for sql in [STALE_DOCUMENT_COUNT_SQL, INDEXED_MTIMES_SQL] {
+            let p = plan(&store, sql);
+            assert!(p.contains("COVERING INDEX idx_chunks_model_doc"), "{p}");
+            assert!(!p.contains("CORRELATED"), "{p}");
+        }
+        // FTS5 reports a rowid lookup as "INDEX 0:=" and a full scan as "INDEX 0:".
+        let p = plan(&store, DELETE_DOC_FTS_SQL);
+        assert!(p.contains("VIRTUAL TABLE INDEX 0:="), "{p}");
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn older_database_is_upgraded_and_keeps_its_search_results() {
+        let tmp_db = std::env::temp_dir().join("marklens-upgrade.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let model = "onnx-multilingual-e5-small-384";
+        {
+            let mut store = VectorStore::open(&tmp_db).unwrap();
+            add_doc(&mut store, "/tmp/gone.md", "# Gone\nremoved again", model);
+            store.remove_document("/tmp/gone.md").unwrap();
+            add_doc(&mut store, "/tmp/a.md", "# A\nalpha gateway text", model);
+            add_doc(&mut store, "/tmp/b.md", "# B\nbravo gateway text", model);
+            // What an older version leaves behind: its index, and full-text rows numbered on their own.
+            // Those numbers fall behind the chunk ids, which are never reused after a delete.
+            store
+                .conn
+                .execute_batch(
+                    "DROP INDEX idx_chunks_model_doc;
+                     CREATE INDEX idx_chunks_model ON chunks(model_id);
+                     DELETE FROM settings WHERE key = 'fts_rowid_aligned';
+                     DELETE FROM chunks_fts;
+                     INSERT INTO chunks_fts(rowid, chunk_id, doc_path, heading, text)
+                         SELECT id - 1, id, doc_path, heading, text FROM chunks;",
+                )
+                .unwrap();
+        }
+        let mut store = VectorStore::open(&tmp_db).unwrap();
+        // Before the upgrade, replacing a document must not touch rows of another one.
+        add_doc(&mut store, "/tmp/a.md", "# A\nalpha gateway text, edited", model);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks_fts WHERE doc_path = '/tmp/b.md'"), 1);
+
+        store.optimize_schema().unwrap();
+        store.optimize_schema().unwrap();
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_chunks_model_doc'"), 1);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_chunks_model'"), 0);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks_fts WHERE rowid <> CAST(chunk_id AS INTEGER)"), 0);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks_fts"), count(&store, "SELECT COUNT(*) FROM chunks"));
+        let filter = SearchFilter { mode: SearchMode::Exact, ..Default::default() };
+        let hits = store.hybrid_search_filtered("gateway", &[], model, 10, &filter, None, &[]).unwrap();
+        assert_eq!(hits.len(), 2);
+
+        store.remove_document("/tmp/a.md").unwrap();
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks_fts WHERE doc_path = '/tmp/a.md'"), 0);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks_fts WHERE doc_path = '/tmp/b.md'"), 1);
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn stale_model_chunks_are_removed_in_batches() {
+        let tmp_db = std::env::temp_dir().join("marklens-stale-batches.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let mut store = VectorStore::open(&tmp_db).unwrap();
+        for (i, model) in ["old-a", "old-b", "old-b", "new"].iter().enumerate() {
+            add_doc(&mut store, &format!("/tmp/{i}.md"), &format!("# T{i}\ntext number {i}"), model);
+        }
+        assert_eq!(store.get_indexed_mtimes("new").len(), 1);
+        assert_eq!(store.prune_stale_model_chunks("new", 1).unwrap(), 1);
+        let mut removed = 1;
+        while let n @ 1.. = store.prune_stale_model_chunks("new", 2).unwrap() {
+            removed += n;
+        }
+        assert_eq!(removed, 3);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks"), 1);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks_fts"), 1);
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    fn paths_for(store: &VectorStore, query: &str, qvec: &[f32], model: &str, filter: &SearchFilter) -> Vec<String> {
+        store
+            .hybrid_search_filtered(query, qvec, model, 10, filter, None, &[])
+            .unwrap()
+            .into_iter()
+            .map(|h| h.path)
+            .collect()
+    }
+
+    #[test]
+    fn snippet_survives_letters_that_grow_when_lowercased() {
+        // `İ` is 2 bytes and 3 when lowercased. A position found in the lowercased text pointed into the
+        // middle of a letter here, and the search panicked.
+        for shift in 1..4 {
+            let text = format!("# Başlık\n{} üüüü güvenlik açığı {}", "İ".repeat(shift), "ü".repeat(300));
+            let snippet = make_snippet(&text, "güvenlik");
+            assert!(snippet.contains("güvenlik açığı"), "{snippet}");
+        }
+        let long = format!("# T\n{} KULLANICI girişi {}", "İı ".repeat(100), "x ".repeat(200));
+        for query in ["kullanıcı", "KULLANICI", "nasıl kullanıcı", "\"kullanıcı girişi\""] {
+            let snippet = make_snippet(&long, query);
+            assert!(snippet.starts_with('…') && snippet.contains("KULLANICI girişi"), "{query}: {snippet}");
+            assert_eq!(snippet.chars().count(), 182);
+        }
+        assert!(make_snippet(&long, "yok").starts_with("İı"));
+    }
+
+    #[test]
+    fn exact_search_finds_matches_in_a_small_folder() {
+        let tmp_db = std::env::temp_dir().join("marklens-exact-scope.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let mut store = VectorStore::open(&tmp_db).unwrap();
+        // The short notes outside the folder rank higher and outnumber the candidate pool.
+        for i in 0..150 {
+            add_doc(&mut store, &format!("/tmp/big/{i}.md"), &format!("# N{i}\ngateway note {i}"), "m");
+        }
+        for i in 0..3 {
+            let filler = "unrelated words that make this chunk longer ".repeat(8);
+            add_doc(&mut store, &format!("/tmp/small/{i}.md"), &format!("# S{i}\n{filler} gateway {i}"), "m");
+        }
+        let small = ["/tmp/small".to_string()];
+        let big = ["/tmp/big".to_string()];
+        let exact = SearchFilter { mode: SearchMode::Exact, ..Default::default() };
+        let in_folder = SearchFilter { folder: Some("/tmp/small".to_string()), ..exact.clone() };
+        for (filter, allowed, excluded) in [
+            (&in_folder, None, &[][..]),
+            (&exact, Some(&small[..]), &[][..]),
+            (&exact, None, &big[..]),
+        ] {
+            let hits = store.hybrid_search_filtered("gateway", &[], "m", 10, filter, allowed, excluded).unwrap();
+            assert_eq!(hits.len(), 3);
+            assert!(hits.iter().all(|h| h.path.starts_with("/tmp/small/")));
+        }
+        assert_eq!(paths_for(&store, "gateway", &[], "m", &exact).len(), 10);
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn semantic_mode_ranks_by_similarity_alone() {
+        let tmp_db = std::env::temp_dir().join("marklens-semantic-order.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let mut store = VectorStore::open(&tmp_db).unwrap();
+        // Similarities as close together as those of the real model.
+        for (path, mtime, sim) in [
+            ("/tmp/ws/new.md", 900i64, 0.861f32),
+            ("/tmp/ws/archive/best.md", 100, 0.874),
+            ("/tmp/ws/old.md", 100, 0.868),
+            ("/tmp/ws/archive/tie.md", 900, 0.850),
+            ("/tmp/ws/tie.md", 100, 0.850),
+        ] {
+            let raw = format!("# {path}\nbody of {path}");
+            let (hash, title, tags, chunks) = VectorStore::prepare_document_chunks(&raw, Path::new(path));
+            assert_eq!(chunks.len(), 1);
+            let vecs = vec![vec![sim, (1.0 - sim * sim).sqrt()]];
+            store.upsert_document(path, mtime, &hash, &title, &tags, &chunks, &vecs, "m").unwrap();
+        }
+        let filter = SearchFilter { mode: SearchMode::Semantic, ..Default::default() };
+        assert_eq!(
+            paths_for(&store, "anything", &[1.0, 0.0], "m", &filter),
+            [
+                "/tmp/ws/archive/best.md",
+                "/tmp/ws/old.md",
+                "/tmp/ws/new.md",
+                "/tmp/ws/tie.md",
+                "/tmp/ws/archive/tie.md"
+            ]
+        );
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn dotted_and_dotless_i_match_in_every_case() {
+        let tmp_db = std::env::temp_dir().join("marklens-dotless-i.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let mut store = VectorStore::open(&tmp_db).unwrap();
+        add_doc(&mut store, "/tmp/lower.md", "# Rapor\nsızma testi ve kullanıcı girişi", "m");
+        add_doc(&mut store, "/tmp/upper.md", "# RAPOR\nSIZMA TESTİ VE KULLANICI GİRİŞİ", "m");
+        let filter = SearchFilter { mode: SearchMode::Exact, ..Default::default() };
+        let found = |store: &VectorStore, q: &str| paths_for(store, q, &[], "m", &filter).len();
+        let queries = ["sızma", "SIZMA", "Sızma", "sizma", "KULLANICI girişi", "\"sızma testi\"", "\"SIZMA TESTİ\""];
+        for q in queries {
+            assert_eq!(found(&store, q), 2, "{q}");
+        }
+
+        // A database from before this change finds what it did before, and everything once upgraded.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM settings WHERE key = 'fts_dotless_i_folded';
+                 DELETE FROM chunks_fts;
+                 INSERT INTO chunks_fts(rowid, chunk_id, doc_path, heading, text)
+                     SELECT id, id, doc_path, heading, text FROM chunks;",
+            )
+            .unwrap();
+        assert_eq!(found(&store, "sızma"), 1);
+        assert_eq!(found(&store, "SIZMA"), 1);
+        store.optimize_schema().unwrap();
+        for q in queries {
+            assert_eq!(found(&store, q), 2, "{q}");
+        }
+        // The stored note itself keeps its letters.
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM chunks WHERE text LIKE '%sızma testi%'"), 1);
+        store.remove_document("/tmp/lower.md").unwrap();
+        assert_eq!(found(&store, "sızma"), 1);
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn asking_for_more_results_reaches_every_match() {
+        let tmp_db = std::env::temp_dir().join("marklens-more-results.db");
+        let _ = std::fs::remove_file(&tmp_db);
+        let mut store = VectorStore::open(&tmp_db).unwrap();
+        for i in 0..70 {
+            let words = "filler ".repeat(i % 9);
+            add_doc(&mut store, &format!("/tmp/{i}.md"), &format!("# N{i}\ngateway {words} note {i}"), "m");
+        }
+        let qvec = l2_normalize(fast_local_hash_embed("gateway"));
+        for mode in [SearchMode::Hybrid, SearchMode::Exact, SearchMode::Semantic] {
+            let filter = SearchFilter { mode, ..Default::default() };
+            // The app asks for one more than it shows, to know whether there is a next page.
+            let mut shown = HashSet::new();
+            for limit in [15, 30, 45, 60, 75] {
+                let hits = store
+                    .hybrid_search_filtered("gateway", &qvec, "m", limit + 1, &filter, None, &[])
+                    .unwrap();
+                assert_eq!(hits.len(), (limit + 1).min(70), "{mode:?} {limit}");
+                shown.extend(hits.into_iter().take(limit).map(|h| h.path));
+                assert!(shown.len() >= limit.min(70));
+            }
+            assert_eq!(shown.len(), 70, "{mode:?}");
+        }
         let _ = std::fs::remove_file(&tmp_db);
     }
 

@@ -1,9 +1,11 @@
 use crate::mcp;
 use crate::vectordb::embedder::{EmbedderProvider, FolderRule};
 use crate::vectordb::store::{SearchFilter, SearchMode};
-use crate::vectordb::{default_app_data_dir, open_in_desktop_app, VectorEngine};
+use crate::vectordb::{default_app_data_dir, open_in_desktop_app, VectorEngine, VectorProgressEvent};
 use serde_json::{json, Value};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const SUBCOMMANDS: &[&str] = &[
     "mcp",
@@ -196,6 +198,88 @@ COMMANDS:
     );
 }
 
+/// One line per progress event, without the elapsed time.
+fn progress_line(ev: &VectorProgressEvent) -> String {
+    let part = if ev.part_total > 0 {
+        format!(" ({}/{})", ev.part_done, ev.part_total)
+    } else {
+        String::new()
+    };
+    match ev.phase.as_str() {
+        "preparing" => "Preparing database".to_string(),
+        "scanning" => format!("Scanning: {} files found", ev.total),
+        "loading_model" => "Loading embedding model".to_string(),
+        "cleaning" => format!("Removing old entries{part}"),
+        "compacting" => "Compacting database".to_string(),
+        "indexing" => {
+            let done = ev.indexed + ev.skipped;
+            let pct = done as f64 * 100.0 / ev.total.max(1) as f64;
+            let part = if ev.part_total > 0 {
+                format!(" (chunk {}/{})", ev.part_done, ev.part_total)
+            } else {
+                String::new()
+            };
+            format!(
+                "{pct:5.1}%  {done}/{}  {} updated, {} unchanged  {}{part}",
+                ev.total, ev.indexed, ev.skipped, ev.current_file
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Shows indexing progress on stderr, so stdout keeps only the result (also with `--json`).
+/// A terminal gets one line that is rewritten; a log file gets a line per phase and every 10 seconds.
+struct ProgressPrinter {
+    tty: bool,
+    started: Instant,
+    last_line: Option<Instant>,
+    last_phase: String,
+}
+
+impl ProgressPrinter {
+    const LOG_EVERY: Duration = Duration::from_secs(10);
+    const MAX_WIDTH: usize = 110;
+
+    fn new() -> Self {
+        Self {
+            tty: std::io::stderr().is_terminal(),
+            started: Instant::now(),
+            last_line: None,
+            last_phase: String::new(),
+        }
+    }
+
+    fn show(&mut self, ev: &VectorProgressEvent) {
+        if ev.done {
+            return;
+        }
+        let secs = self.started.elapsed().as_secs();
+        let line = format!("[{:02}:{:02}] {}", secs / 60, secs % 60, progress_line(ev));
+        let mut err = std::io::stderr().lock();
+        if self.tty {
+            // Cut to one row: a wrapped line could not be rewritten.
+            let line: String = line.chars().take(Self::MAX_WIDTH).collect();
+            let _ = write!(err, "\r\x1b[2K{line}");
+            let _ = err.flush();
+        } else if ev.phase != self.last_phase
+            || self.last_line.map_or(true, |t| t.elapsed() >= Self::LOG_EVERY)
+        {
+            let _ = writeln!(err, "{line}");
+            self.last_line = Some(Instant::now());
+        }
+        self.last_phase.clone_from(&ev.phase);
+    }
+
+    fn finish(&self) {
+        if self.tty {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+}
+
 async fn run_subcommand(
     cmd: &str,
     args: &[String],
@@ -352,9 +436,12 @@ async fn run_subcommand(
                     println!("Saved rule for: {canon}");
                 }
             } else {
+                let mut progress = ProgressPrinter::new();
                 let summary = engine
-                    .reindex_with_progress(Some(&canon), None, |_| {})
-                    .await?;
+                    .reindex_with_progress(Some(&canon), None, |ev| progress.show(&ev))
+                    .await;
+                progress.finish();
+                let summary = summary?;
                 if as_json {
                     print_json(&summary)?;
                 } else {
@@ -369,9 +456,12 @@ async fn run_subcommand(
         "reindex" => {
             let folder = flag_val(args, "--folder");
             let collection = flag_val(args, "--collection");
+            let mut progress = ProgressPrinter::new();
             let summary = engine
-                .reindex_with_progress(folder.as_deref(), collection.as_deref(), |_| {})
-                .await?;
+                .reindex_with_progress(folder.as_deref(), collection.as_deref(), |ev| progress.show(&ev))
+                .await;
+            progress.finish();
+            let summary = summary?;
             if as_json {
                 print_json(&summary)?;
             } else {
@@ -701,6 +791,28 @@ fn positional(args: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_lines_show_counts_and_chunk_position() {
+        let mut ev = VectorProgressEvent {
+            phase: "indexing".into(),
+            indexed: 500,
+            skipped: 56,
+            total: 10573,
+            current_file: "big.md".into(),
+            part_done: 64,
+            part_total: 2729,
+            ..Default::default()
+        };
+        assert_eq!(
+            progress_line(&ev),
+            "  5.3%  556/10573  500 updated, 56 unchanged  big.md (chunk 64/2729)"
+        );
+        ev.phase = "cleaning".into();
+        assert_eq!(progress_line(&ev), "Removing old entries (64/2729)");
+        assert!(progress_line(&VectorProgressEvent { phase: "indexing".into(), ..Default::default() })
+            .contains("0/0"));
+    }
 
     #[test]
     fn positional_preserves_dashes_and_double_dash_terminator() {

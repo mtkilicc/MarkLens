@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
 import { renderMarkdown, decodeBase64Utf8, buildStandalonePdfHtml, sanitizeMermaidSvg } from './renderer.js';
 import { createEditor } from './editor.js';
+import { SEARCH_PAGE_SIZE, takeNewResults } from './search-pages.js';
 import {
   isTauri,
   invoke,
@@ -47,6 +48,7 @@ const state = {
   vecSearchMode: 'hybrid',
   vecIndexing: false,
   vecLastSignature: '',
+  vecSyncedSignature: '', // state of the index the open results were last matched against
   vecSearchSeq: 0,
   vecRuleDirty: false,
   explorerRoot: '',
@@ -1708,6 +1710,7 @@ function renderVecStatus(st, { preserveEditor = false } = {}) {
       vecStaleBannerEl.textContent = '';
     }
   }
+  scheduleBackgroundIndexPoll(st);
   if (!state.vecIndexing && vecProgressEl) {
     if (st.indexing) {
       vecProgressEl.classList.remove('hidden');
@@ -1915,20 +1918,40 @@ function renderVecStatus(st, { preserveEditor = false } = {}) {
   }
 }
 
+// Another process (CLI, MCP) is indexing: look again every few seconds until it is done.
+let backgroundIndexTimer = null;
+function scheduleBackgroundIndexPoll(st) {
+  clearTimeout(backgroundIndexTimer);
+  backgroundIndexTimer = null;
+  if (!st.indexing || state.vecIndexing) return;
+  backgroundIndexTimer = setTimeout(() => {
+    backgroundIndexTimer = null;
+    refreshVecStatus({ syncResults: true });
+  }, 2500);
+}
+
+let vecStatusInFlight = false;
 async function refreshVecStatus({ syncResults = false } = {}) {
-  if (!isTauri()) return;
+  if (!isTauri() || vecStatusInFlight) return;
+  vecStatusInFlight = true;
   try {
-    const prevSig = state.vecLastSignature;
     const st = await invoke('vector_get_status');
     renderVecStatus(st, { preserveEditor: true });
-    if (syncResults && prevSig && state.vecLastSignature !== prevSig) {
+    // While indexing, the counts change all the time; the open results are refreshed once at the end.
+    if (st.indexing) return;
+    const changed = state.vecSyncedSignature && state.vecSyncedSignature !== state.vecLastSignature;
+    if (syncResults || !state.vecSyncedSignature) state.vecSyncedSignature = state.vecLastSignature;
+    if (syncResults && changed) {
       if (state.sidebarOpen && state.sidebarTab === 'search' && vecQueryEl.value.trim()) {
-        runVectorSearch();
+        runVectorSearch({ keepLimit: true });
       } else if (state.sidebarOpen && state.sidebarTab === 'related') {
         refreshRelated();
       }
     }
-  } catch {}
+  } catch {
+  } finally {
+    vecStatusInFlight = false;
+  }
 }
 
 function extractHighlightTerms(query) {
@@ -1980,7 +2003,73 @@ function appendHighlightedText(container, text, query) {
 }
 
 let vecDebounceTimer = null;
-async function runVectorSearch() {
+let vecShownKeys = new Set();
+let vecResultLimit = SEARCH_PAGE_SIZE;
+
+function queryVectorSearch(query, topK) {
+  const params = { query, topK, mode: state.vecSearchMode };
+  if (state.vecScope.startsWith('col:')) {
+    params.collection = state.vecScope.slice(4);
+  } else if (state.vecScope.startsWith('dir:')) {
+    params.folder = state.vecScope.slice(4);
+  }
+  return invoke('vector_search', params);
+}
+
+function createResultCard(h, q) {
+  const card = document.createElement('div');
+  card.className = 'vec-result-item';
+  const pct = h.semanticScore > 0 ? `${Math.round(h.semanticScore * 100)}%` : h.score.toFixed(3);
+  card.innerHTML = `
+    <div class="vec-result-top">
+      <span class="vec-result-title"></span>
+      <span class="vec-result-score">${pct}</span>
+    </div>
+    <div class="vec-result-meta"></div>
+    <div class="vec-result-snippet"></div>`;
+  card.querySelector('.vec-result-title').textContent = h.title || h.fileName;
+  const dupTag = h.duplicateCount > 0 ? ` · +${h.duplicateCount} cop${h.duplicateCount === 1 ? 'y' : 'ies'}` : '';
+  card.querySelector('.vec-result-meta').textContent = `${h.fileName} · ${h.heading} (L${h.startLine})${dupTag}`;
+  appendHighlightedText(card.querySelector('.vec-result-snippet'), h.snippet, q);
+  card.addEventListener('click', () => openDocumentPath(h.path, { jumpToLine: h.startLine }));
+  return card;
+}
+
+function renderResultCount(hasMore) {
+  const n = vecShownKeys.size;
+  vecResultsMetaEl.textContent = hasMore ? `First ${n} results` : `${n} result${n === 1 ? '' : 's'}`;
+  vecResultsMetaEl.classList.remove('hidden');
+}
+
+function createShowMoreButton(q, seq) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'small-btn vec-more-btn';
+  btn.textContent = 'Show more';
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = 'Loading…';
+    const limit = vecResultLimit + SEARCH_PAGE_SIZE;
+    try {
+      const hits = await queryVectorSearch(q, limit + 1);
+      if (seq !== state.vecSearchSeq) return;
+      vecResultLimit = limit;
+      const { fresh, hasMore } = takeNewResults(vecShownKeys, hits, limit);
+      for (const h of fresh) btn.before(createResultCard(h, q));
+      renderResultCount(hasMore);
+      if (!hasMore) btn.remove();
+    } catch (err) {
+      if (seq === state.vecSearchSeq) showToast(`Search error: ${err}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Show more';
+    }
+  });
+  return btn;
+}
+
+/** `keepLimit` repeats the search on screen as far down as the user has already opened it. */
+async function runVectorSearch({ keepLimit = false } = {}) {
   const seq = ++state.vecSearchSeq;
   const q = vecQueryEl.value.trim();
   btnVecClear.classList.toggle('hidden', q.length === 0);
@@ -1990,42 +2079,23 @@ async function runVectorSearch() {
     return;
   }
   if (!isTauri()) return;
+  if (!keepLimit) vecResultLimit = SEARCH_PAGE_SIZE;
+  const limit = vecResultLimit;
   renderEmptyMessage(vecResultsEl, 'Searching…');
   try {
-    const params = { query: q, topK: 15, mode: state.vecSearchMode };
-    if (state.vecScope.startsWith('col:')) {
-      params.collection = state.vecScope.slice(4);
-    } else if (state.vecScope.startsWith('dir:')) {
-      params.folder = state.vecScope.slice(4);
-    }
-    const hits = await invoke('vector_search', params);
+    const hits = await queryVectorSearch(q, limit + 1);
     if (seq !== state.vecSearchSeq) return;
     if (!hits.length) {
       vecResultsMetaEl.classList.add('hidden');
       renderEmptyMessage(vecResultsEl, 'No matching notes found.');
       return;
     }
-    vecResultsMetaEl.textContent = `${hits.length} result${hits.length === 1 ? '' : 's'}`;
-    vecResultsMetaEl.classList.remove('hidden');
-    vecResultsEl.innerHTML = '';
-    for (const h of hits) {
-      const card = document.createElement('div');
-      card.className = 'vec-result-item';
-      const pct = h.semanticScore > 0 ? `${Math.round(h.semanticScore * 100)}%` : h.score.toFixed(3);
-      card.innerHTML = `
-        <div class="vec-result-top">
-          <span class="vec-result-title"></span>
-          <span class="vec-result-score">${pct}</span>
-        </div>
-        <div class="vec-result-meta"></div>
-        <div class="vec-result-snippet"></div>`;
-      card.querySelector('.vec-result-title').textContent = h.title || h.fileName;
-      const dupTag = h.duplicateCount > 0 ? ` · +${h.duplicateCount} cop${h.duplicateCount === 1 ? 'y' : 'ies'}` : '';
-      card.querySelector('.vec-result-meta').textContent = `${h.fileName} · ${h.heading} (L${h.startLine})${dupTag}`;
-      appendHighlightedText(card.querySelector('.vec-result-snippet'), h.snippet, q);
-      card.addEventListener('click', () => openDocumentPath(h.path, { jumpToLine: h.startLine }));
-      vecResultsEl.appendChild(card);
-    }
+    vecShownKeys = new Set();
+    const { fresh, hasMore } = takeNewResults(vecShownKeys, hits, limit);
+    vecResultsEl.replaceChildren(...fresh.map((h) => createResultCard(h, q)));
+    if (hasMore) vecResultsEl.appendChild(createShowMoreButton(q, seq));
+    vecResultsEl.scrollTop = 0;
+    renderResultCount(hasMore);
   } catch (err) {
     if (seq !== state.vecSearchSeq) return;
     vecResultsMetaEl.classList.add('hidden');
@@ -2120,7 +2190,7 @@ document.querySelectorAll('#vec-ext-chips .ext-chip').forEach((chip) => {
 vecQueryEl.addEventListener('input', () => {
   btnVecClear.classList.toggle('hidden', vecQueryEl.value.trim().length === 0);
   clearTimeout(vecDebounceTimer);
-  vecDebounceTimer = setTimeout(runVectorSearch, 220);
+  vecDebounceTimer = setTimeout(() => runVectorSearch(), 220);
 });
 vecQueryEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
@@ -2594,6 +2664,18 @@ async function bootstrap() {
       vecProgressTextEl.textContent = `Error: ${p.error}`;
       return;
     }
+    if (p.phase === 'preparing' || p.phase === 'compacting') {
+      vecProgressEl.classList.remove('hidden');
+      vecProgressBarEl.classList.add('scanning');
+      vecProgressTextEl.textContent = p.phase === 'preparing' ? 'Preparing database…' : 'Compacting database…';
+      return;
+    }
+    if (p.phase === 'cleaning') {
+      vecProgressBarEl.classList.add('scanning');
+      vecProgressBarEl.style.width = '100%';
+      vecProgressTextEl.textContent = `Removing old entries… ${p.partDone}/${p.partTotal}`;
+      return;
+    }
     if (p.phase === 'scanning') {
       vecProgressEl.classList.remove('hidden');
       vecProgressBarEl.classList.add('scanning');
@@ -2621,12 +2703,13 @@ async function bootstrap() {
     vecProgressBarEl.style.width = `${pct}%`;
     vecProgressTextEl.textContent = p.done
       ? `Done: ${p.indexed} indexed, ${p.skipped} unchanged`
-      : `${done}/${p.total} — ${p.currentFile}`;
+      : `${done}/${p.total} — ${p.currentFile}${p.partTotal > 0 ? ` (part ${p.partDone}/${p.partTotal})` : ''}`;
     if (p.done) setTimeout(() => vecProgressEl.classList.add('hidden'), 2200);
   });
 
   await listen('vector-db-updated', () => {
-    if (state.vecIndexing) return;
+    // Our own run reports through vector-progress; for others the poll timer is already set.
+    if (state.vecIndexing || backgroundIndexTimer) return;
     refreshVecStatus({ syncResults: true });
   });
 

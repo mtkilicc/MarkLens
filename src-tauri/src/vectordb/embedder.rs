@@ -6,13 +6,42 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::hash::{Hash, Hasher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 pub const ONNX_MODEL_ID: &str = "onnx-multilingual-e5-small-384";
 pub const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB
 const MAX_ONNX_DOC_CHARS: usize = 1200;
 const MAX_ONNX_QUERY_CHARS: usize = 512;
-const ONNX_BATCH_SIZE: usize = 32;
+/// Attention memory grows with batch size x (longest text)^2, so batches stay small.
+const ONNX_BATCH_SIZE: usize = 4;
+/// Upper bound for ONNX Runtime threads; the default would use every core.
+const ONNX_MAX_THREADS: usize = 4;
+/// The model (~470 MB on disk) is dropped after this much inactivity.
+const ONNX_IDLE_UNLOAD: Duration = Duration::from_secs(120);
+const ONNX_IDLE_CHECK: Duration = Duration::from_secs(15);
+
+fn onnx_thread_count() -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    (cores / 2).clamp(1, ONNX_MAX_THREADS)
+}
+
+/// Group text indices of similar length so padding to the longest text wastes little work.
+fn length_sorted_batches(texts: &[String], batch_size: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|&i| texts[i].len());
+    order.chunks(batch_size.max(1)).map(|c| c.to_vec()).collect()
+}
+
+/// Empty `slot` when it has not been used for `idle`. Returns true when nothing is loaded any more.
+fn unload_if_idle<T>(slot: &Mutex<Option<T>>, last_used: &Mutex<Instant>, idle: Duration) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let elapsed = last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+    if guard.is_some() && elapsed >= idle {
+        *guard = None;
+    }
+    guard.is_none()
+}
 
 const BINARY_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tiff", "tif", "heic",
@@ -545,6 +574,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
 pub struct Embedder {
     onnx_cache_dir: PathBuf,
     onnx_model: Arc<Mutex<Option<TextEmbedding>>>,
+    onnx_last_used: Arc<Mutex<Instant>>,
     #[cfg(test)]
     use_mock: bool,
 }
@@ -554,6 +584,7 @@ impl Embedder {
         Self {
             onnx_cache_dir: models_dir,
             onnx_model: Arc::new(Mutex::new(None)),
+            onnx_last_used: Arc::new(Mutex::new(Instant::now())),
             #[cfg(test)]
             use_mock: false,
         }
@@ -564,6 +595,7 @@ impl Embedder {
         Self {
             onnx_cache_dir: models_dir,
             onnx_model: Arc::new(Mutex::new(None)),
+            onnx_last_used: Arc::new(Mutex::new(Instant::now())),
             use_mock: true,
         }
     }
@@ -573,15 +605,25 @@ impl Embedder {
         if self.use_mock {
             return true;
         }
-        self.onnx_model
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
+        // Never wait here: the lock is held while a batch is being embedded.
+        match self.onnx_model.try_lock() {
+            Ok(g) => g.is_some(),
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(_)) => false,
+        }
     }
 
     pub fn init_onnx(&self) -> Result<(), String> {
         #[cfg(test)]
         if self.use_mock {
+            return Ok(());
+        }
+        if self
+            .onnx_model
+            .lock()
+            .map_err(|_| "ONNX lock poisoned".to_string())?
+            .is_some()
+        {
             return Ok(());
         }
         let dir = self.onnx_cache_dir.join("intfloat-multilingual-e5-small");
@@ -605,7 +647,7 @@ impl Embedder {
         if guard.is_some() {
             return Ok(());
         }
-        let onnx_file = std::fs::read(&model_path)
+        let onnx_file = super::onnx_mapped::read_with_mapped_tables(&model_path)
             .map_err(|e| format!("Failed reading {}: {e}", model_path.display()))?;
         let tokenizer_files = TokenizerFiles {
             tokenizer_file: std::fs::read(&tok_path)
@@ -619,13 +661,37 @@ impl Embedder {
         };
         let mut user_model = UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files);
         user_model.pooling = Some(Pooling::Mean);
-        let opts = InitOptionsUserDefined::default();
+        // Without the arena, memory goes back to the system instead of staying at the peak.
+        let opts = InitOptionsUserDefined::default()
+            .with_intra_threads(onnx_thread_count())
+            // On macOS ort adds CoreML by default, whatever providers are listed. It converts the
+            // model while loading, which took over 3.7 GB and left hundreds of MB in the temp folder.
+            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+            // Where the table references made by `onnx_mapped` are resolved.
+            .with_session_config(
+                "session.model_external_initializers_file_folder_path",
+                dir.to_string_lossy(),
+            )
+            .with_execution_providers(vec![ort::ep::CPU::default().with_arena_allocator(false).build()]);
         let model = TextEmbedding::try_new_from_user_defined(user_model, opts).map_err(|e| {
             use std::error::Error as _;
             let cause = e.source().map(|s| format!(": {s}")).unwrap_or_default();
             format!("Failed to initialize MultilingualE5Small ONNX model: {e}{cause}")
         })?;
         *guard = Some(model);
+        self.touch_onnx();
+        drop(guard);
+
+        // One watcher per loaded model; it ends when the model is unloaded or the engine is gone.
+        let slot = Arc::downgrade(&self.onnx_model);
+        let last_used = Arc::clone(&self.onnx_last_used);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(ONNX_IDLE_CHECK);
+            let Some(slot) = slot.upgrade() else { return };
+            if unload_if_idle(&slot, &last_used, ONNX_IDLE_UNLOAD) {
+                return;
+            }
+        });
         Ok(())
     }
 
@@ -790,22 +856,35 @@ impl Embedder {
         Ok(out)
     }
 
+    fn touch_onnx(&self) {
+        *self.onnx_last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
     fn embed_with_onnx(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
-        if !self.is_onnx_loaded() {
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
+        for batch in length_sorted_batches(&texts, ONNX_BATCH_SIZE) {
             self.init_onnx()?;
+            // Locked per batch, so searches can run between the batches of a long indexing job.
+            let mut guard = self
+                .onnx_model
+                .lock()
+                .map_err(|_| "ONNX lock poisoned".to_string())?;
+            let model = guard
+                .as_mut()
+                .ok_or_else(|| "ONNX model not initialized".to_string())?;
+            let refs: Vec<&str> = batch.iter().map(|&i| texts[i].as_str()).collect();
+            let vecs = model
+                .embed(refs, Some(ONNX_BATCH_SIZE))
+                .map_err(|e| format!("ONNX embed failed: {e}"))?;
+            if vecs.len() != batch.len() {
+                return Err("ONNX returned an unexpected number of embeddings".to_string());
+            }
+            for (&i, v) in batch.iter().zip(vecs) {
+                out[i] = l2_normalize(v);
+            }
+            self.touch_onnx();
         }
-        let mut guard = self
-            .onnx_model
-            .lock()
-            .map_err(|_| "ONNX lock poisoned".to_string())?;
-        let model = guard
-            .as_mut()
-            .ok_or_else(|| "ONNX model not initialized".to_string())?;
-        let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-        let vecs = model
-            .embed(refs, Some(ONNX_BATCH_SIZE))
-            .map_err(|e| format!("ONNX embed failed: {e}"))?;
-        Ok(vecs.into_iter().map(l2_normalize).collect())
+        Ok(out)
     }
 
     async fn embed_with_http(
@@ -957,4 +1036,40 @@ pub fn bytes_to_floats(b: &[u8]) -> Vec<f32> {
         out.push(f32::from_le_bytes(arr));
     }
     out
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[test]
+    fn batches_are_small_length_sorted_and_cover_every_text() {
+        let texts: Vec<String> = [900, 10, 500, 20, 700, 30, 40, 800, 50]
+            .iter()
+            .map(|n| "x".repeat(*n))
+            .collect();
+        let batches = length_sorted_batches(&texts, ONNX_BATCH_SIZE);
+        assert!(batches.iter().all(|b| b.len() <= ONNX_BATCH_SIZE));
+        let flat: Vec<usize> = batches.concat();
+        assert!(flat.windows(2).all(|w| texts[w[0]].len() <= texts[w[1]].len()));
+        let mut seen = flat;
+        seen.sort_unstable();
+        assert_eq!(seen, (0..texts.len()).collect::<Vec<_>>());
+        assert!(length_sorted_batches(&[], ONNX_BATCH_SIZE).is_empty());
+    }
+
+    #[test]
+    fn idle_model_is_unloaded_and_recent_one_is_kept() {
+        let slot = Mutex::new(Some(1u8));
+        let last_used = Mutex::new(Instant::now());
+        assert!(!unload_if_idle(&slot, &last_used, Duration::from_secs(60)));
+        assert!(slot.lock().unwrap().is_some());
+        assert!(unload_if_idle(&slot, &last_used, Duration::ZERO));
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn thread_count_stays_within_the_cap() {
+        assert!((1..=ONNX_MAX_THREADS).contains(&onnx_thread_count()));
+    }
 }
