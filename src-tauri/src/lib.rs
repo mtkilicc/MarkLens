@@ -1,6 +1,7 @@
 mod app_nap;
 pub mod cli;
 pub mod commands;
+mod file_ops;
 pub mod mcp;
 pub mod navigator;
 pub mod pdf;
@@ -327,6 +328,13 @@ pub fn run() {
             commands::resolve_md_link,
             commands::resolve_md_wikilink,
             commands::reveal_path,
+            commands::file_create,
+            commands::file_rename,
+            commands::file_move,
+            commands::file_put_back,
+            commands::file_duplicate,
+            commands::file_count,
+            commands::file_trash,
             commands::export_pdf_file,
             commands::pick_markdown_file,
             commands::pick_folder,

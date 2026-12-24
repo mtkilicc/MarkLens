@@ -2589,11 +2589,12 @@ checksum = "e20f57f9918e5bd7bc58c22cdd70a6afc7375d4dd9683af5f2b34bd3d2bba619"
 
 [[package]]
 name = "marklens"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
  "fastembed",
+ "gio",
  "notify",
  "objc2",
  "objc2-foundation",

@@ -1,6 +1,6 @@
 [package]
 name = "marklens"
-version = "0.5.0"
+version = "0.6.0"
 description = "Cross-platform Markdown editor & viewer with real A4 PDF export and local SQLite hybrid Vector DB"
 edition = "2021"
 default-run = "marklens"
@@ -41,9 +41,13 @@ base64 = "0.22"
 unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Already used by tauri; needed here to switch App Nap off while indexing.
+# Already used by tauri; needed here to switch App Nap off while indexing and to move files to the Trash.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "bitflags", "NSObject", "NSProcessInfo", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "bitflags", "NSError", "NSFileManager", "NSObject", "NSProcessInfo", "NSString", "NSURL"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already used by tauri; needed here to move files to the Trash.
+gio = "0.22"
 
 [profile.release]
 strip = "symbols"

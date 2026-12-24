@@ -196,6 +196,7 @@ pub struct VectorEngine {
     embedder: Embedder,
     indexing: Arc<Mutex<bool>>,
     cancel_flag: Arc<AtomicBool>,
+    last_job: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
 }
 
 impl VectorEngine {
@@ -211,6 +212,7 @@ impl VectorEngine {
             embedder: Embedder::new(models_dir),
             indexing: Arc::new(Mutex::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            last_job: Arc::default(),
         })
     }
 
@@ -227,6 +229,7 @@ impl VectorEngine {
             embedder: Embedder::new_mock_for_tests(models_dir),
             indexing: Arc::new(Mutex::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            last_job: Arc::default(),
         })
     }
 
@@ -390,6 +393,89 @@ impl VectorEngine {
         .await
         .map_err(|e| format!("Compact task failed: {e}"))??;
         self.status()
+    }
+
+    /// Runs index updates of single files in the background, one after another in the order of the calls.
+    /// Side by side, the update of a rename could write old text over that of a later save.
+    pub fn run_in_order(&self, job: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut last = self.last_job.lock().unwrap_or_else(|e| e.into_inner());
+        let before = last.take();
+        *last = Some(tauri::async_runtime::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            job.await;
+        }));
+    }
+
+    /// Takes over a renamed or moved file or folder, so that it need not be embedded again.
+    /// Folder rules and standalone files under the old path follow it.
+    pub async fn path_moved(&self, old: &Path, new: &Path) -> Result<(), String> {
+        let (old_s, new_s) = (old.to_string_lossy().to_string(), new.to_string_lossy().to_string());
+        let is_dir = new.is_dir();
+        let store_arc = Arc::clone(&self.store);
+        let has_new_files = tokio::task::spawn_blocking(move || {
+            let mut store = store_arc.lock().map_err(|_| "Store lock poisoned".to_string())?;
+            let cfg = store.get_config();
+            let mut rules = store.get_folder_rules();
+            let mut standalone = store.get_standalone_files();
+            let follow = |p: &String| path_matches_prefix(p, &old_s).then(|| format!("{new_s}{}", &p[old_s.len()..]));
+            let targets: Vec<String> = rules.iter().map(|r| &r.path).chain(&standalone).filter_map(follow).collect();
+            if !targets.is_empty() {
+                // The rule of a folder that was at the new place before, and is in the Trash now, gives way.
+                rules.retain(|r| !targets.contains(&r.path));
+                standalone.retain(|f| !targets.contains(f));
+                for path in rules.iter_mut().map(|r| &mut r.path).chain(standalone.iter_mut()) {
+                    if let Some(target) = follow(path) {
+                        *path = target;
+                    }
+                }
+                store.set_folder_rules(&rules)?;
+                store.set_standalone_files(&standalone)?;
+            }
+            if !is_dir {
+                // The title of a note without a heading is its file name, so index it anew.
+                return store.remove_document(&old_s).map(|_| false);
+            }
+            store.move_documents(&old_s, &new_s)?;
+            let mut known = store.document_paths()?;
+            known.retain(|p| path_matches_prefix(p, &new_s));
+            // Documents that no indexed folder covers any more would stay in the results for good.
+            let (kept, gone): (Vec<String>, Vec<String>) = known.into_iter().partition(|p| {
+                let path = Path::new(p);
+                standalone.contains(p)
+                    || find_most_specific_rule(path, &rules)
+                        .is_some_and(|r| cfg.should_index_file(path, Path::new(&r.path), Some(&r)))
+            });
+            store.remove_documents(&gone)?;
+            drop(store);
+
+            let Some(rule) = find_most_specific_rule(Path::new(&new_s), &rules) else { return Ok(false) };
+            let kept: HashSet<String> = kept.into_iter().collect();
+            let on_disk = collect_files_cancellable(
+                Path::new(&new_s), &cfg, Some(&rule), &AtomicBool::new(false), |_, _, _| {},
+            );
+            Ok(on_disk.iter().any(|f| !kept.contains(f.to_string_lossy().as_ref())))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let standalone = self.store.lock().is_ok_and(|s| s.get_standalone_files().iter().any(|f| Path::new(f) == new));
+        if !is_dir && (standalone || self.is_path_in_indexed_folders(new)) {
+            return self.index_single_file(new).await;
+        }
+        if has_new_files {
+            // Files that were not indexed at the old place.
+            self.reindex_with_progress(Some(&new.to_string_lossy()), None, |_| {}).await?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the documents of a file or folder that went to the Trash. Folder rules stay, so that
+    /// putting it back brings everything back.
+    pub fn path_removed(&self, path: &Path) -> Result<usize, String> {
+        let mut store = self.store.lock().map_err(|_| "Store lock poisoned".to_string())?;
+        store.remove_documents_under_prefix(&path.to_string_lossy())
     }
 
     pub fn is_path_in_indexed_folders(&self, path: &Path) -> bool {
@@ -661,6 +747,28 @@ impl VectorEngine {
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<VectorProgressEvent>();
 
+        // Taken before the scan: a file that is indexed while the scan runs is not in its list, but not gone.
+        let known: Vec<String> = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "Store lock poisoned".to_string())?;
+            if scoped {
+                let filter = SearchFilter {
+                    include_isolated: true,
+                    ..Default::default()
+                };
+                let prefixes: Vec<String> = selected_rules.iter().map(|r| r.path.clone()).collect();
+                store
+                    .list_documents(&filter, Some(&prefixes), &[], None, 100_000, 0)?
+                    .into_iter()
+                    .map(|d| d.path)
+                    .collect()
+            } else {
+                store.document_paths()?
+            }
+        };
+
         let selected_rules_scan = selected_rules.clone();
         let cfg_scan = cfg.clone();
         let standalone_scan = standalone.clone();
@@ -819,27 +927,7 @@ impl VectorEngine {
             return self.finish_reindex(progress, "cancelled", indexed, skipped, 0, total);
         }
 
-        let missing: Vec<String> = {
-            let store = self
-                .store
-                .lock()
-                .map_err(|_| "Store lock poisoned".to_string())?;
-            let known: Vec<String> = if scoped {
-                let filter = SearchFilter {
-                    include_isolated: true,
-                    ..Default::default()
-                };
-                let prefixes: Vec<String> = selected_rules.iter().map(|r| r.path.clone()).collect();
-                store
-                    .list_documents(&filter, Some(&prefixes), &[], None, 100_000, 0)?
-                    .into_iter()
-                    .map(|d| d.path)
-                    .collect()
-            } else {
-                store.document_paths()?
-            };
-            known.into_iter().filter(|p| !seen.contains(p)).collect()
-        };
+        let missing: Vec<String> = known.into_iter().filter(|p| !seen.contains(p)).collect();
 
         // Removed in batches: the store is free in between, and Stop works here too.
         let mut pruned = 0usize;
@@ -962,19 +1050,26 @@ impl VectorEngine {
             let (doc_vecs, tail) = rest.split_at(doc.chunks.len());
             rest = tail;
             // Locked per document, so searches do not wait for the whole batch.
-            self.store
+            let mut store = self
+                .store
                 .lock()
-                .map_err(|_| "Store lock poisoned".to_string())?
-                .upsert_document(
-                    &doc.path,
-                    doc.mtime,
-                    &doc.hash,
-                    &doc.title,
-                    &doc.tags,
-                    &doc.chunks,
-                    doc_vecs,
-                    model_id,
-                )?;
+                .map_err(|_| "Store lock poisoned".to_string())?;
+            // Renamed, deleted, or saved in MarkLens since it was read: do not bring the old state back.
+            let path = Path::new(&doc.path);
+            let mtime = file_mtime(path);
+            if !path.is_file() || (mtime != doc.mtime && store.indexed_mtime(&doc.path) == Some(mtime)) {
+                continue;
+            }
+            store.upsert_document(
+                &doc.path,
+                doc.mtime,
+                &doc.hash,
+                &doc.title,
+                &doc.tags,
+                &doc.chunks,
+                doc_vecs,
+                model_id,
+            )?;
             indexed += 1;
         }
         Ok(indexed)
@@ -2102,6 +2197,180 @@ mod tests {
         eng_a.store.lock().unwrap().clear_indexing_state(99999);
         assert!(!eng_b.status().unwrap().indexing);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_run_keeps_what_changes_while_it_is_going_on() {
+        let base = std::env::temp_dir().join("marklens-run-race-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        let docs = std::fs::canonicalize(base.join("docs")).unwrap();
+        for name in ["a", "b", "gone"] {
+            std::fs::write(docs.join(format!("{name}.md")), format!("# {name}\n\ntext {name}\n")).unwrap();
+        }
+        let engine = VectorEngine::new_for_tests(base.join("data")).unwrap();
+        engine.update_folder_rule(FolderRule::new(docs.to_string_lossy().to_string())).unwrap();
+        let mut done = false;
+        let summary = engine
+            .reindex_with_progress(None, None, |ev| {
+                if ev.phase != "indexing" || done {
+                    // Progress is reported only now and then; wait, so that the first file is reported.
+                    std::thread::sleep(std::time::Duration::from_millis(if done { 0 } else { 300 }));
+                    return;
+                }
+                done = true;
+                // After the scan: a note is created and indexed, and another one is deleted.
+                let new = docs.join("new.md");
+                std::fs::write(&new, "# New\n\nfresh\n").unwrap();
+                std::fs::remove_file(docs.join("gone.md")).unwrap();
+                let (hash, title, tags, chunks) = VectorStore::prepare_document_chunks("# New\n\nfresh\n", &new);
+                let vecs = vec![vec![0.5f32; 8]; chunks.len()];
+                let model = EmbedderConfig::default().model_id();
+                engine.store.lock().unwrap()
+                    .upsert_document(&new.to_string_lossy(), file_mtime(&new), &hash, &title, &tags, &chunks, &vecs, &model)
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        assert!(done);
+        assert_eq!(summary.pruned, 0);
+        let mut left: Vec<String> = engine.store.lock().unwrap().document_paths().unwrap();
+        left.sort();
+        let names: Vec<_> = left.iter().map(|p| short_file_name(p)).collect();
+        assert_eq!(names, ["a.md", "b.md", "new.md"]);
+
+        // Read by a run, but deleted or saved again before the run writes them.
+        let pending = |name: &str, text: &str, mtime: i64| {
+            let path = docs.join(name);
+            let (hash, title, tags, chunks) = VectorStore::prepare_document_chunks(text, &path);
+            PendingDoc { path: path.to_string_lossy().to_string(), mtime, hash, title, tags, chunks }
+        };
+        let batch = vec![pending("gone.md", "# Gone", 1), pending("a.md", "# Old", 1), pending("b.md", "# Same", file_mtime(&docs.join("b.md")))];
+        let mut emit = |_| {};
+        let mut progress = Progress {
+            store: Arc::clone(&engine.store),
+            pid: 0,
+            emit: &mut emit,
+            last_emit: None,
+            last_heartbeat: None,
+        };
+        let cfg = EmbedderConfig::default();
+        let n = engine.embed_and_store(&cfg, &cfg.model_id(), batch, &mut progress, 0, 0, 3).await.unwrap();
+        assert_eq!(n, 1);
+        let mut titles: Vec<String> = engine.list_documents(SearchFilter::default(), None, 10, 0).unwrap().into_iter().map(|d| d.title).collect();
+        titles.sort();
+        assert_eq!(titles, ["New", "Same", "a"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn background_jobs_run_in_the_order_of_the_calls() {
+        let base = std::env::temp_dir().join("marklens-job-order-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let engine = VectorEngine::new_for_tests(base.clone()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..20u64 {
+            let tx = tx.clone();
+            engine.run_in_order(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20 - i)).await;
+                tx.send(i).unwrap();
+            });
+        }
+        drop(tx);
+        let mut got = Vec::new();
+        while let Some(i) = rx.recv().await {
+            got.push(i);
+        }
+        assert_eq!(got, (0..20).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn index_follows_renamed_moved_and_removed_paths() {
+        let base = std::env::temp_dir().join("marklens-path-moved-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a/x/deep")).unwrap();
+        std::fs::create_dir_all(base.join("a/x-other")).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let write = |p: &str, text: &str| std::fs::write(base.join(p), text).unwrap();
+        write("a/x/one.md", "# One\nzebra\n");
+        write("a/x/deep/two.md", "# Two\ngiraffe\n");
+        write("a/x-other/three.md", "# Three\nlion\n");
+        write("a/untitled.md", "text without a heading\n");
+        let engine = VectorEngine::new_for_tests(base.join("data")).unwrap();
+        let mut rule = FolderRule::new(base.join("a").to_string_lossy().to_string());
+        rule.collection = "zoo".to_string();
+        engine.update_folder_rule(rule).unwrap();
+        engine.reindex_with_progress(None, None, |_| {}).await.unwrap();
+
+        let docs = || {
+            let mut d: Vec<(String, String)> = engine
+                .list_documents(SearchFilter::default(), None, 100, 0)
+                .unwrap()
+                .into_iter()
+                .map(|d| (Path::new(&d.path).strip_prefix(&base).unwrap().to_string_lossy().to_string(), d.title))
+                .collect();
+            d.sort();
+            d.into_iter().map(|(p, t)| format!("{p}={t}")).collect::<Vec<_>>()
+        };
+        let chunk_ids = || engine.store.lock().unwrap().chunk_ids_for_tests();
+        let mv = |from: &str, to: &str| {
+            std::fs::rename(base.join(from), base.join(to)).unwrap();
+            (base.join(from), base.join(to))
+        };
+
+        // A folder: new paths, same embeddings, and a neighbour whose name starts the same stays.
+        let before = chunk_ids();
+        let (old, new) = mv("a/x", "a/y");
+        engine.path_moved(&old, &new).await.unwrap();
+        assert_eq!(docs(), ["a/untitled.md=untitled", "a/x-other/three.md=Three", "a/y/deep/two.md=Two", "a/y/one.md=One"]);
+        assert_eq!(chunk_ids(), before);
+        let hits = engine.search_filtered("giraffe", 5, SearchFilter { mode: SearchMode::Exact, ..Default::default() }).await.unwrap();
+        assert!(hits.len() == 1 && hits[0].path.ends_with("a/y/deep/two.md"), "{hits:?}");
+
+        // A file: the title that comes from its name follows.
+        let (old, new) = mv("a/untitled.md", "a/plan.md");
+        engine.path_moved(&old, &new).await.unwrap();
+        assert_eq!(docs()[0], "a/plan.md=plan");
+
+        // Out of the indexed folders and back in.
+        let (old, new) = mv("a/y/deep", "outside/deep");
+        engine.path_moved(&old, &new).await.unwrap();
+        assert_eq!(docs().len(), 3);
+        let (old, new) = mv("outside/deep", "a/deep");
+        engine.path_moved(&old, &new).await.unwrap();
+        assert!(docs().contains(&"a/deep/two.md=Two".to_string()), "{:?}", docs());
+
+        // The indexed folder itself: its rule follows with its settings.
+        let (old, new) = mv("a", "b");
+        engine.path_moved(&old, &new).await.unwrap();
+        assert!(docs().len() == 4 && docs().iter().all(|d| d.starts_with("b/")), "{:?}", docs());
+        let rules = engine.status().unwrap().stats.folder_rules;
+        assert!(rules.len() == 1 && rules[0].path == new.to_string_lossy() && rules[0].collection == "zoo");
+
+        // Trash and undo.
+        let (old, new) = mv("b/x-other", "outside/trash");
+        assert_eq!(engine.path_removed(&old).unwrap(), 1);
+        assert_eq!(docs().len(), 3);
+        std::fs::rename(&new, &old).unwrap();
+        engine.path_moved(&new, &old).await.unwrap();
+        assert_eq!(docs().len(), 4);
+
+        // An indexed folder takes the name of an indexed folder that went to the Trash: one rule stays.
+        std::fs::create_dir_all(base.join("c")).unwrap();
+        write("c/four.md", "# Four\nwolf\n");
+        let mut rule = FolderRule::new(base.join("c").to_string_lossy().to_string());
+        rule.collection = "wild".to_string();
+        engine.update_folder_rule(rule).unwrap();
+        let (old, _) = mv("b", "outside/b");
+        engine.path_removed(&old).unwrap();
+        let (old, new) = mv("c", "b");
+        engine.path_moved(&old, &new).await.unwrap();
+        let rules = engine.status().unwrap().stats.folder_rules;
+        assert!(rules.len() == 1 && rules[0].collection == "wild", "{rules:?}");
+        assert_eq!(docs(), ["b/four.md=Four"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

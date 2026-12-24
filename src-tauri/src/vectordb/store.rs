@@ -726,6 +726,48 @@ impl VectorStore {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    pub fn indexed_mtime(&self, path: &str) -> Option<i64> {
+        self.conn
+            .query_row("SELECT mtime FROM documents WHERE path = ?1", [path], |r| r.get(0))
+            .ok()
+    }
+
+    #[cfg(test)]
+    pub fn chunk_ids_for_tests(&self) -> Vec<i64> {
+        let mut stmt = self.conn.prepare("SELECT id FROM chunks ORDER BY id").unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// Give the documents under a renamed or moved folder their new paths. Their embeddings stay.
+    pub fn move_documents(&mut self, old: &str, new: &str) -> Result<usize, String> {
+        let mut paths = self.document_paths()?;
+        paths.retain(|p| path_matches_prefix(p, old));
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        {
+            // Chunks point to their document, so the reference is checked at the end.
+            tx.execute_batch("PRAGMA defer_foreign_keys = ON;").map_err(|e| e.to_string())?;
+            let mut del_fts = tx.prepare(DELETE_DOC_FTS_SQL).map_err(|e| e.to_string())?;
+            let mut del_doc = tx.prepare("DELETE FROM documents WHERE path = ?1").map_err(|e| e.to_string())?;
+            let mut move_doc = tx
+                .prepare("UPDATE documents SET path = ?2 WHERE path = ?1")
+                .map_err(|e| e.to_string())?;
+            let mut move_chunks = tx
+                .prepare("UPDATE chunks SET doc_path = ?2 WHERE doc_path = ?1")
+                .map_err(|e| e.to_string())?;
+            for path in &paths {
+                let target = format!("{new}{}", &path[old.len()..]);
+                // An entry of a file that was at the new place before.
+                del_fts.execute([&target]).map_err(|e| e.to_string())?;
+                del_doc.execute([&target]).map_err(|e| e.to_string())?;
+                move_doc.execute([path, &target]).map_err(|e| e.to_string())?;
+                move_chunks.execute([path, &target]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(paths.len())
+    }
+
     pub fn remove_documents_under_prefix(&mut self, prefix: &str) -> Result<usize, String> {
         let norm_prefix = prefix.trim_end_matches(['/', '\\']);
         let mut under = self.document_paths()?;

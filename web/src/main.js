@@ -2,6 +2,7 @@ import DOMPurify from 'dompurify';
 import { renderMarkdown, decodeBase64Utf8, buildStandalonePdfHtml, sanitizeMermaidSvg } from './renderer.js';
 import { createEditor } from './editor.js';
 import { SEARCH_PAGE_SIZE, takeNewResults } from './search-pages.js';
+import { editName, enableRowDrag, openContextMenu, remapPath, renameSelectionEnd } from './file-tree.js';
 import {
   isTauri,
   invoke,
@@ -55,6 +56,7 @@ const state = {
   explorerFilter: '',
   explorerNotice: '',
   explorerRenderSeq: 0,
+  explorerSelected: '',     // path of the row that has the keyboard focus
   expandedFolders: new Set(),
   dirCache: new Map(),
   dirTruncated: new Set(),
@@ -101,6 +103,8 @@ const btnExplorerCollapseAll = document.getElementById('btn-explorer-collapse-al
 const btnExplorerLocate = document.getElementById('btn-explorer-locate');
 const btnExplorerPick = document.getElementById('btn-explorer-pick');
 const btnExplorerRefresh = document.getElementById('btn-explorer-refresh');
+const btnExplorerNewNote = document.getElementById('btn-explorer-new-note');
+const btnExplorerNewFolder = document.getElementById('btn-explorer-new-folder');
 
 // Vector DB DOM refs
 const vecQueryEl = document.getElementById('vec-query');
@@ -220,15 +224,20 @@ function renderEmptyMessage(container, message) {
   container.replaceChildren(el);
 }
 
-function confirmDiscardIfDirty(actionLabel = 'leave this document') {
+/** Asks a yes/no question. In the desktop app `window.confirm` is replaced by one that returns a promise. */
+async function ask(question) {
+  return (await window.confirm(question)) === true;
+}
+
+async function confirmDiscardIfDirty(actionLabel = 'leave this document') {
   if (!state.dirty) return true;
-  return window.confirm(`You have unsaved changes in "${state.title || 'Untitled.md'}". Discard changes and ${actionLabel}?`);
+  return ask(`You have unsaved changes in "${state.title || 'Untitled.md'}". Discard changes and ${actionLabel}?`);
 }
 
 // ---------- Document Load / Save / Navigate ----------
 async function openDocumentPath(path, { pushHistory = true, jumpToLine = null, force = false } = {}) {
   if (!isTauri()) return;
-  if (!force && !confirmDiscardIfDirty('open another file')) return;
+  if (!force && !(await confirmDiscardIfDirty('open another file'))) return;
   try {
     const res = await invoke('read_markdown_file', { path });
     if (pushHistory && state.filePath && state.filePath !== res.path) {
@@ -277,8 +286,8 @@ async function openDocumentPath(path, { pushHistory = true, jumpToLine = null, f
   }
 }
 
-function newBlankDocument({ force = false } = {}) {
-  if (!force && !confirmDiscardIfDirty('create a new document')) return;
+async function newBlankDocument({ force = false } = {}) {
+  if (!force && !(await confirmDiscardIfDirty('create a new document'))) return;
   state.filePath = '';
   state.baseDir = '';
   state.title = 'Untitled.md';
@@ -297,7 +306,7 @@ function newBlankDocument({ force = false } = {}) {
 }
 
 async function promptOpenFile() {
-  if (!confirmDiscardIfDirty('open another file')) return;
+  if (!(await confirmDiscardIfDirty('open another file'))) return;
   const path = await openFileDialog();
   if (path) await openDocumentPath(path, { force: true });
 }
@@ -333,7 +342,7 @@ async function saveDocument(forceSaveAs = false) {
 
 async function goBack() {
   if (!state.historyBack.length) return;
-  if (!confirmDiscardIfDirty('go back')) return;
+  if (!(await confirmDiscardIfDirty('go back')) || !state.historyBack.length) return;
   const prev = state.historyBack.pop();
   if (state.filePath) state.historyForward.push(state.filePath);
   await openDocumentPath(prev, { pushHistory: false, force: true });
@@ -341,7 +350,7 @@ async function goBack() {
 
 async function goForward() {
   if (!state.historyForward.length) return;
-  if (!confirmDiscardIfDirty('go forward')) return;
+  if (!(await confirmDiscardIfDirty('go forward')) || !state.historyForward.length) return;
   const next = state.historyForward.pop();
   if (state.filePath) state.historyBack.push(state.filePath);
   await openDocumentPath(next, { pushHistory: false, force: true });
@@ -1189,6 +1198,7 @@ function buildFileRow(entry) {
     item.appendChild(extBadge);
   }
 
+  prepareTreeRow(item, entry);
   item.addEventListener('click', () => openDocumentPath(entry.path));
   return item;
 }
@@ -1237,6 +1247,7 @@ function buildFolderRow(entry, { isExpanded, chev, onToggle }) {
 
   actions.append(enterBtn, searchBtn);
   lbl.append(chev, icon, nameSpan, actions);
+  prepareTreeRow(lbl, entry);
   lbl.addEventListener('click', onToggle);
   lbl.addEventListener('dblclick', (e) => {
     e.stopPropagation();
@@ -1396,6 +1407,10 @@ async function renderDirChildren(dirPath, container, { force = false, seq = stat
 
 async function refreshFolderTree({ force = false } = {}) {
   const seq = ++state.explorerRenderSeq;
+  const hadFocus = explorerTreeEl.contains(document.activeElement);
+  const canCreate = isTauri() && Boolean(state.explorerRoot || state.baseDir);
+  btnExplorerNewNote.disabled = !canCreate;
+  btnExplorerNewFolder.disabled = !canCreate;
   if (!isTauri()) {
     renderExplorerBreadcrumbs('');
     if (btnExplorerUp) btnExplorerUp.disabled = true;
@@ -1441,6 +1456,8 @@ async function refreshFolderTree({ force = false } = {}) {
       const current = explorerTreeEl.querySelector('.tree-file.current');
       if (current) current.scrollIntoView({ block: 'nearest' });
     }
+    // Rendering replaced the focused row.
+    if (hadFocus) (treeRowOf(state.explorerSelected) || explorerTreeEl).focus({ preventScroll: true });
   } catch (err) {
     if (seq !== state.explorerRenderSeq) return;
     renderEmptyMessage(explorerTreeEl, `Error: ${err}`);
@@ -1562,11 +1579,269 @@ btnExplorerFilterClear?.addEventListener('click', () => {
   explorerFilterEl?.focus();
   refreshFolderTree({ force: false });
 });
-explorerTreeEl?.addEventListener('keydown', (e) => {
-  if (e.key === 'Backspace' && document.activeElement === explorerTreeEl) {
-    e.preventDefault();
-    btnExplorerUp.click();
+
+// ---------- File Operations (menu, keys, drag, inline names) ----------
+const TREE_ROW = '.tree-file, .tree-folder-label';
+const isMac = /Mac/i.test(navigator.userAgent);
+const TRASH_NAME = /Win/i.test(navigator.userAgent) ? 'Recycle Bin' : 'Trash';
+
+function prepareTreeRow(row, entry) {
+  row.tabIndex = -1;
+  row.dataset.path = entry.path;
+  row.dataset.name = entry.name;
+  row.dataset.folder = entry.isDirectory ? '1' : '';
+  row.addEventListener('focus', () => { state.explorerSelected = entry.path; });
+}
+
+function treeRowOf(path) {
+  const want = normalizePathSep(path);
+  if (!want) return null;
+  return [...explorerTreeEl.querySelectorAll(TREE_ROW)].find((r) => normalizePathSep(r.dataset.path) === want) || null;
+}
+
+function parentPath(path) {
+  return String(path).replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '') || '/';
+}
+
+/** The folder that new items go into: the selected folder, the folder of the selected file, or the root. */
+function targetFolder() {
+  const row = treeRowOf(state.explorerSelected);
+  if (!row) return state.explorerRoot;
+  return row.dataset.folder ? row.dataset.path : parentPath(row.dataset.path);
+}
+
+/** Shows `path` in the tree, selected, after something changed on disk. */
+async function revealInTree(path, { focus = true } = {}) {
+  if (path) {
+    state.explorerSelected = path;
+    expandAncestorsForFile(path, state.explorerRoot);
   }
+  await refreshFolderTree({ force: true });
+  const row = treeRowOf(path);
+  if (!row) return;
+  row.scrollIntoView({ block: 'nearest' });
+  if (focus) row.focus({ preventScroll: true });
+}
+
+/** Points everything that remembers a path to its new place. Unsaved text in the editor stays. */
+function followMovedPath(from, to) {
+  const move = (p) => remapPath(p, from, to);
+  state.historyBack = state.historyBack.map(move);
+  state.historyForward = state.historyForward.map(move);
+  state.expandedFolders = new Set([...state.expandedFolders].map((p) => normalizePathSep(move(p))));
+  state.explorerSelected = move(state.explorerSelected);
+  if (state.vecCustomFolder) state.vecCustomFolder = move(state.vecCustomFolder);
+  if (state.vecScope.startsWith('dir:')) state.vecScope = `dir:${move(state.vecScope.slice(4))}`;
+  const next = move(state.filePath);
+  if (!state.filePath || next === state.filePath) return;
+  state.filePath = next;
+  state.baseDir = parentPath(next);
+  state.title = baseName(next);
+  docTitleEl.textContent = state.title;
+  statusPathEl.textContent = next;
+  updateDirtyUI();
+  doRender(editor.getContent()); // relative images and links start from the new folder
+}
+
+async function putBack(from, to) {
+  try {
+    const path = await invoke('file_put_back', { from, to });
+    followMovedPath(from, path);
+    await revealInTree(path);
+  } catch (err) {
+    showToast(`Undo failed: ${err}`);
+  }
+}
+
+async function startCreate(folder, dir = targetFolder()) {
+  if (!dir) {
+    showToast('Open a folder first');
+    return;
+  }
+  clearExplorerFilter();
+  const isRoot = normalizePathSep(dir) === normalizePathSep(state.explorerRoot);
+  if (!isRoot) {
+    expandAncestorsForFile(dir, state.explorerRoot);
+    state.expandedFolders.add(normalizePathSep(dir));
+  }
+  await refreshFolderTree();
+  const container = isRoot ? explorerTreeEl : treeRowOf(dir)?.nextElementSibling;
+  if (!container) return;
+  container.querySelector(':scope > .vec-empty')?.remove();
+  const holder = document.createElement('div');
+  holder.className = 'tree-name-editor';
+  container.prepend(holder);
+  editName(holder, {
+    placeholder: folder ? 'Folder name' : 'Note name',
+    submit: (name) => invoke('file_create', { dir, name, folder }),
+    done: async (path, left) => {
+      holder.remove();
+      if (path?.error) showToast(path.error);
+      const created = typeof path === 'string' ? path : '';
+      await revealInTree(created, { focus: !left });
+      if (created && !folder) await openDocumentPath(created);
+    },
+  });
+}
+
+function startRename(row) {
+  const { path, name, folder } = row.dataset;
+  const holder = document.createElement('div');
+  holder.className = 'tree-name-editor';
+  row.replaceWith(holder);
+  editName(holder, {
+    value: name,
+    selectionEnd: renameSelectionEnd(name, Boolean(folder)),
+    submit: (next) => invoke('file_rename', { path, name: next }),
+    done: async (next, left) => {
+      holder.replaceWith(row);
+      if (next?.error) showToast(next.error);
+      if (typeof next !== 'string') {
+        if (!left) row.focus({ preventScroll: true });
+        return;
+      }
+      followMovedPath(path, next);
+      await revealInTree(next, { focus: !left });
+      if (next !== path) showToast(`Renamed to ${baseName(next)}`, 'Undo', () => putBack(next, path));
+    },
+  });
+}
+
+async function moveEntry(path, dir) {
+  try {
+    const next = await invoke('file_move', { path, dir });
+    if (next === path) return;
+    followMovedPath(path, next);
+    await revealInTree(next);
+    showToast(`Moved ${baseName(next)} to ${baseName(dir)}`, 'Undo', () => putBack(next, path));
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function duplicateEntry(path) {
+  try {
+    await revealInTree(await invoke('file_duplicate', { path }));
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function trashEntry({ path, name, folder }) {
+  let question = `Move “${name}” to the ${TRASH_NAME}?`;
+  if (folder) {
+    const n = await invoke('file_count', { path });
+    question += `\n\nThe folder contains ${n >= 1000 ? 'at least 1000 files' : n === 1 ? '1 file' : `${n} files`}, including files that Files does not show.`;
+  }
+  if (isPathInside(state.filePath, path) && state.dirty) question += `\n\nYour unsaved changes in “${state.title}” will be lost.`;
+  if (!(await ask(question))) return;
+  try {
+    const place = await invoke('file_trash', { path });
+    const gone = (p) => isPathInside(p, path);
+    state.historyBack = state.historyBack.filter((p) => !gone(p));
+    state.historyForward = state.historyForward.filter((p) => !gone(p));
+    if (gone(state.filePath)) await newBlankDocument({ force: true });
+    updateHistoryUI();
+    state.explorerSelected = '';
+    await revealInTree('');
+    explorerTreeEl.focus({ preventScroll: true });
+    if (place) showToast(`Moved ${name} to the ${TRASH_NAME}`, 'Undo', () => putBack(place, path));
+    else showToast(`Moved ${name} to the ${TRASH_NAME}`);
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function copyPath(path) {
+  try {
+    await navigator.clipboard.writeText(path);
+    showToast('Path copied');
+  } catch (err) {
+    showToast(`Copy failed: ${err}`);
+  }
+}
+
+async function pickFolderAndMove(path) {
+  const dir = await openFolderDialog();
+  if (dir) await moveEntry(path, dir);
+}
+
+function showTreeMenu(row, x, y) {
+  const create = (dir) => [
+    { label: 'New note', run: () => startCreate(false, dir) },
+    { label: 'New folder', run: () => startCreate(true, dir) },
+  ];
+  if (!row) {
+    if (!state.explorerRoot) return;
+    openContextMenu([...create(state.explorerRoot), null, { label: 'Refresh', run: () => refreshFolderTree({ force: true }) }], x, y);
+    return;
+  }
+  const { path, folder } = row.dataset;
+  const entry = { ...row.dataset };
+  row.focus({ preventScroll: true });
+  openContextMenu([
+    ...(folder
+      ? [...create(path), null,
+        { label: 'Open as root', run: () => drillIntoFolder(path) },
+        { label: 'Search in this folder', run: () => searchInFolder(path) }]
+      : [{ label: 'Open', hint: 'Enter', run: () => openDocumentPath(path) }, ...create(parentPath(path))]),
+    null,
+    { label: 'Rename', hint: 'F2', run: () => { const r = treeRowOf(path); if (r) startRename(r); } },
+    ...(folder ? [] : [{ label: 'Duplicate', run: () => duplicateEntry(path) }]),
+    { label: 'Move to…', run: () => pickFolderAndMove(path) },
+    null,
+    { label: isMac ? 'Reveal in Finder' : 'Show in file manager', run: () => invoke('reveal_path', { path }).catch((err) => showToast(String(err))) },
+    { label: 'Copy path', run: () => copyPath(path) },
+    null,
+    { label: `Move to ${TRASH_NAME}`, hint: isMac ? '⌘⌫' : 'Del', danger: true, run: () => trashEntry(entry) },
+  ], x, y);
+}
+
+btnExplorerNewNote.addEventListener('click', () => startCreate(false));
+btnExplorerNewFolder.addEventListener('click', () => startCreate(true));
+
+explorerTreeEl.addEventListener('contextmenu', (e) => {
+  if (e.target.closest('input')) return;
+  e.preventDefault();
+  const row = e.target.closest(TREE_ROW);
+  // The menu key reports no pointer position.
+  const box = (row || explorerTreeEl).getBoundingClientRect();
+  const byKey = !e.clientX && !e.clientY;
+  showTreeMenu(row, byKey ? box.left + 24 : e.clientX, byKey ? box.top + 20 : e.clientY);
+});
+
+explorerTreeEl.addEventListener('keydown', (e) => {
+  const row = e.target.closest(TREE_ROW);
+  const mod = e.metaKey || e.ctrlKey;
+  const isTrashKey = e.key === 'Delete' || (e.key === 'Backspace' && mod);
+  if (e.key === 'Backspace' && !mod) btnExplorerUp.click();
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const rows = [...explorerTreeEl.querySelectorAll(TREE_ROW)].filter((r) => r.offsetParent);
+    const at = rows.indexOf(row);
+    const next = rows[at < 0 ? 0 : at + (e.key === 'ArrowDown' ? 1 : -1)];
+    next?.focus();
+  } else if (row && !mod && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+    const open = row.dataset.folder && !row.nextElementSibling.classList.contains('collapsed');
+    if (row.dataset.folder && open === (e.key === 'ArrowLeft')) row.click();
+    else if (e.key === 'ArrowLeft') treeRowOf(parentPath(row.dataset.path))?.focus();
+  } else if (row && !mod && e.key === 'Enter' && !e.target.closest('button')) row.click();
+  else if (row && e.key === 'F2') startRename(row);
+  else if (row && isTrashKey) trashEntry({ ...row.dataset });
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
+});
+
+enableRowDrag(explorerTreeEl, {
+  rowSelector: TREE_ROW,
+  targetOf: (el) => {
+    const row = el.closest(TREE_ROW);
+    if (row?.dataset.folder) return { el: row, path: row.dataset.path };
+    const dir = row ? parentPath(row.dataset.path) : state.explorerRoot;
+    return { el: treeRowOf(dir) || explorerTreeEl, path: dir };
+  },
+  canDrop: (path, dir) => !isPathInside(dir, path) && normalizePathSep(parentPath(path)) !== normalizePathSep(dir),
+  drop: moveEntry,
 });
 
 // ---------- Vector DB UI & Dynamic Rules ----------

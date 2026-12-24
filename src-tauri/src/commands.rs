@@ -1,4 +1,5 @@
 use crate::cli::build_mcp_client_config;
+use crate::file_ops;
 use crate::navigator::{
     expand_folder_bounded as nav_expand_folder_bounded, list_directory_listing, resolve_link,
     resolve_wikilink, reveal_in_file_manager, scan_folder_tree, BoundedExpandResult, DirListing,
@@ -98,13 +99,7 @@ pub fn save_markdown_file(
     state.watcher.watch(app, &canon, &content);
 
     // Auto-reindex in background if file sits inside an indexed Vector DB folder
-    let ve = vector.inner().clone();
-    let target = canon.clone();
-    tauri::async_runtime::spawn(async move {
-        if ve.is_path_in_indexed_folders(&target) {
-            let _ = ve.index_single_file(&target).await;
-        }
-    });
+    index_in_background(vector.inner(), canon.clone());
 
     Ok(ReadFileResponse {
         path: canon.to_string_lossy().to_string(),
@@ -172,6 +167,120 @@ pub fn resolve_md_wikilink(target: String, base_dir: Option<String>) -> LinkReso
 #[tauri::command]
 pub fn reveal_path(path: String) -> Result<(), String> {
     reveal_in_file_manager(Path::new(&path))
+}
+
+/// Follows a renamed or moved path: the open document, its image folder, and the search index.
+fn after_move(app: AppHandle, state: &AppState, vector: &VectorEngine, old: PathBuf, new: &Path) {
+    if let Some(target) = state.watcher.target_under(&old) {
+        if let Ok(rest) = target.strip_prefix(&old) {
+            let target = if rest.as_os_str().is_empty() { new.to_path_buf() } else { new.join(rest) };
+            if let Ok(mut b) = state.active_base_dir.lock() {
+                *b = target.parent().map(Path::to_path_buf);
+            }
+            if let Ok(content) = std::fs::read_to_string(&target) {
+                state.watcher.watch(app, &target, &content);
+            }
+        }
+    }
+    let (ve, new) = (vector.clone(), new.to_path_buf());
+    vector.run_in_order(async move {
+        let _ = ve.path_moved(&old, &new).await;
+    });
+}
+
+fn index_in_background(vector: &VectorEngine, path: PathBuf) {
+    let ve = vector.clone();
+    vector.run_in_order(async move {
+        if ve.is_path_in_indexed_folders(&path) {
+            let _ = ve.index_single_file(&path).await;
+        }
+    });
+}
+
+#[tauri::command]
+pub fn file_create(vector: State<'_, VectorEngine>, dir: String, name: String, folder: bool) -> Result<PathBuf, String> {
+    if folder {
+        return file_ops::create_folder(Path::new(&dir), &name);
+    }
+    let path = file_ops::create_note(Path::new(&dir), &name)?;
+    index_in_background(vector.inner(), path.clone());
+    Ok(path)
+}
+
+#[tauri::command]
+pub fn file_rename(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vector: State<'_, VectorEngine>,
+    path: String,
+    name: String,
+) -> Result<PathBuf, String> {
+    let new = file_ops::rename(Path::new(&path), &name)?;
+    after_move(app, state.inner(), vector.inner(), PathBuf::from(path), &new);
+    Ok(new)
+}
+
+#[tauri::command]
+pub fn file_move(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vector: State<'_, VectorEngine>,
+    path: String,
+    dir: String,
+) -> Result<PathBuf, String> {
+    let new = file_ops::move_into(Path::new(&path), Path::new(&dir))?;
+    after_move(app, state.inner(), vector.inner(), PathBuf::from(path), &new);
+    Ok(new)
+}
+
+/// Undo of `file_rename`, `file_move`, and `file_trash`.
+#[tauri::command]
+pub fn file_put_back(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vector: State<'_, VectorEngine>,
+    from: String,
+    to: String,
+) -> Result<PathBuf, String> {
+    let new = file_ops::put_back(Path::new(&from), Path::new(&to))?;
+    after_move(app, state.inner(), vector.inner(), PathBuf::from(from), &new);
+    Ok(new)
+}
+
+#[tauri::command]
+pub fn file_duplicate(vector: State<'_, VectorEngine>, path: String) -> Result<PathBuf, String> {
+    let copy = file_ops::duplicate(Path::new(&path))?;
+    index_in_background(vector.inner(), copy.clone());
+    Ok(copy)
+}
+
+/// Files in a folder for the question before it goes to the Trash, at most 1000.
+#[tauri::command]
+pub async fn file_count(path: String) -> usize {
+    tokio::task::spawn_blocking(move || file_ops::count_files(Path::new(&path), 1000))
+        .await
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub async fn file_trash(
+    state: State<'_, AppState>,
+    vector: State<'_, VectorEngine>,
+    path: String,
+) -> Result<Option<PathBuf>, String> {
+    let old = PathBuf::from(path);
+    let target = old.clone();
+    let place = tokio::task::spawn_blocking(move || file_ops::trash(&target))
+        .await
+        .map_err(|e| e.to_string())??;
+    if state.watcher.target_under(&old).is_some() {
+        state.watcher.stop();
+    }
+    let ve = vector.inner().clone();
+    vector.run_in_order(async move {
+        let _ = tokio::task::spawn_blocking(move || ve.path_removed(&old)).await;
+    });
+    Ok(place)
 }
 
 #[tauri::command]

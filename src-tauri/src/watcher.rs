@@ -112,6 +112,12 @@ impl FileWatcher {
         }
     }
 
+    /// The watched file when it is `path` or inside it.
+    pub fn target_under(&self, path: &Path) -> Option<PathBuf> {
+        let st = self.inner.lock().ok()?;
+        st.target_path.clone().filter(|t| t.starts_with(path))
+    }
+
     pub fn stop(&self) {
         if let Ok(mut st) = self.inner.lock() {
             st.target_path = None;
