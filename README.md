@@ -2,7 +2,7 @@
 
 Lightweight, cross-platform (**macOS, Windows, Linux**) Markdown **Edit + View** desktop application built with **Tauri v2 (Rust) + CodeMirror 6 + `markdown-it` + offline Mermaid/KaTeX + local SQLite hybrid Vector DB**.
 
-> **Status:** `v0.4.0` pre-release — **macOS (Apple Silicon / arm64)** is built, signed (ad-hoc), and verified, including **live offline Multilingual E5 ONNX** (`intfloat/multilingual-e5-small`). **Windows, Linux, and local HTTP embedding endpoints** are implemented and ready to build/test, but have **not yet been verified on real target environments** (see the [Test & Verification Matrix](#test--verification-matrix) below).
+> **Status:** `v0.4.0` pre-release — **macOS (Apple Silicon / arm64)** is built, signed (ad-hoc), and verified, including **live offline Multilingual E5 ONNX** (`intfloat/multilingual-e5-small`). **Linux** packages (`.deb` / `.AppImage`, Ubuntu 24.04 or newer) pass install, CLI, MCP, search, and window start checks in containers, but have **not been used on a real desktop yet**. **Windows and local HTTP embedding endpoints** are implemented, but have **not yet been verified on real target environments** (see the [Test & Verification Matrix](#test--verification-matrix) below).
 
 ## Key Features
 - **Single-screen Split Edit + View:** `Cmd/Ctrl+1` Edit · `Cmd/Ctrl+2` Split · `Cmd/Ctrl+3` View.
@@ -130,14 +130,15 @@ marklens mcp
 - **Show More (browser, simulated backend):** Passed with 0 console errors — paging to the end, retry after an error, a new query while a page loads, and keeping the opened depth when results refresh.
 - **Interactive Click & Keyboard E2E (Headless Chrome DevTools Protocol, last run on `v0.3.0`):** Passed with **0 console errors / 0 exceptions** — 1-click Dark/Light theme toggle (`Alt+Click` System), direct `Cmd/Ctrl` keyboard shortcuts (`1/2/3`, `Shift+P`, `Shift+L`, `Shift+T`, `B`, `Shift+K`, `F`), pinned lazy Files explorer (drill-in, breadcrumbs, bounded expand/collapse, inline filter, `◎` locate), unified TOC & `#anchor` jump, Search sidebar (`Hybrid` / `Exact` / `Semantic`, scope dropdown, isolated & stale-model UI, debounced `<mark>` highlights, live progress + `Stop`), theme-styled Dark CodeMirror Find bar, interactive task checkboxes, Mermaid lightbox, A4 white-paper preview, and Dark UI → Light A4 PDF export.
 - **macOS arm64 Bundle:** Built release `MarkLens.app` (`38M`, `com.marklens.desktop`, stripped symbols + remapped build paths, duplicate `marklens-cli` removed on macOS), ad-hoc signed (`codesign --verify --deep --strict: OK`), `plutil -lint: OK`, `strings` audit clean of personal/client paths, live launch smoke test passed.
+- **Linux Packages (clean Ubuntu 24.04 containers, x86_64 and arm64):** The `.deb` installs with its dependencies, indexes with the live ONNX model, answers Exact and Semantic searches, lists the MCP tools, and opens a document in a window (Xvfb). The `.AppImage` starts and keeps its window open; on x86_64 its content was tested under emulation. Built by the release workflow (x86_64) and by [`scripts/build-linux-docker.sh`](scripts/build-linux-docker.sh)'s Dockerfile (arm64).
 
 ### Not Yet Tested / Experimental
-- **Windows (`.msi` / NSIS `.exe` + `marklens-cli.exe`):** Build script ([`scripts/build-windows.ps1`](scripts/build-windows.ps1)), console CLI/MCP helper, and `http://mdlocal.localhost` image path handling are implemented, but compile in the release workflow (`v0.3.0` run), but have **not** been runtime-tested on Windows / WebView2 yet.
-- **Linux (`.deb` / `.AppImage`):** Dockerfile ([`docker/Dockerfile.linux`](docker/Dockerfile.linux)) and helper script ([`scripts/build-linux-docker.sh`](scripts/build-linux-docker.sh)) are provided, but have **not** been built or runtime-tested on Linux / WebKitGTK yet. The Linux job of the release workflow fails while linking ONNX Runtime on Ubuntu 22.04.
+- **Windows (`.msi` / NSIS `.exe` + `marklens-cli.exe`):** Build script ([`scripts/build-windows.ps1`](scripts/build-windows.ps1)), console CLI/MCP helper, and `http://mdlocal.localhost` image path handling are implemented and compile in the release workflow, but have **not** been runtime-tested on Windows / WebView2 yet.
+- **Linux Desktop Use:** The packages have **not** been used on a real Linux desktop yet (PDF export, file associations, Wayland, GPU rendering). They need glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+), because the prebuilt ONNX Runtime does not link on Ubuntu 22.04. On older systems the `.deb` installs, but the app does not start.
 - **Local HTTP Embedding Endpoint (oMLX / Ollama):** `/v1/embeddings` client is implemented, but has **not** been tested against a live local inference server yet.
 - **macOS Tier-2 `marklens-pdf` Helper:** Compiled and embedded into `MarkLens.app`, but **not** tested on a Mac without Chrome/Edge/Chromium installed.
 - **Apple Developer Notarization & Clean-System Default Association:** macOS builds are **ad-hoc signed** (not notarized); Finder/`duti` default `.md` registration has **not** been tested on a fresh machine.
-- **GitHub Actions Release Workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) builds macOS and Windows, but has **not** yet completed a full 3-OS run (Linux fails, see above).
+- **GitHub Actions Release Workflow:** [`.github/workflows/release.yml`](.github/workflows/release.yml) has built all three systems, but **not** yet in one complete run.
 
 ## Build from Source
 
@@ -153,7 +154,7 @@ npm --prefix web ci
 ./scripts/install.sh
 ```
 
-### Linux (`.deb` + `.AppImage` via Docker)
+### Linux (`.deb` + `.AppImage` via Docker, for Ubuntu 24.04+ / Debian 13+)
 ```bash
 ./scripts/build-linux-docker.sh   # outputs to dist-linux/
 ```

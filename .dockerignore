@@ -1,0 +1,7 @@
+# Keep local build output (tens of GB) out of the Linux Docker build.
+.git
+src-tauri/target
+web/node_modules
+web/dist
+MarkLens.app
+dist-*
