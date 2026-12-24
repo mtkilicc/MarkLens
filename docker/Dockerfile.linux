@@ -1,5 +1,5 @@
-# Build MarkLens Linux packages (.deb and .AppImage) reproducibly inside Ubuntu 22.04.
-FROM ubuntu:22.04
+# Build MarkLens Linux packages (.deb and .AppImage) reproducibly inside Ubuntu 24.04 (ONNX Runtime needs glibc 2.38+).
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -18,7 +18,7 @@ jobs:
           - os: windows-latest
             bundles: msi,nsis
             artifact: marklens-windows
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             bundles: deb,appimage
             artifact: marklens-linux
 
@@ -35,7 +35,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install Linux dependencies
-        if: matrix.os == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
