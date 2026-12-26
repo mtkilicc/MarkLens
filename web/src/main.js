@@ -2,7 +2,7 @@ import DOMPurify from 'dompurify';
 import { renderMarkdown, decodeBase64Utf8, buildStandalonePdfHtml, sanitizeMermaidSvg } from './renderer.js';
 import { createEditor } from './editor.js';
 import { SEARCH_PAGE_SIZE, takeNewResults } from './search-pages.js';
-import { editName, enableRowDrag, openContextMenu, remapPath, renameSelectionEnd } from './file-tree.js';
+import { editName, enableRowDrag, folderName, openContextMenu, remapPath, renameSelectionEnd } from './file-tree.js';
 import {
   isTauri,
   invoke,
@@ -82,7 +82,7 @@ const sidebarRelatedEl = document.getElementById('sidebar-related');
 const externalBannerEl = document.getElementById('external-banner');
 const toastEl = document.getElementById('toast');
 const toastMsgEl = document.getElementById('toast-msg');
-const toastActionEl = document.getElementById('toast-action');
+const toastActionsEl = document.getElementById('toast-actions');
 const lightboxEl = document.getElementById('lightbox');
 const lightboxContentEl = document.getElementById('lightbox-content');
 const btnBack = document.getElementById('btn-back');
@@ -165,22 +165,23 @@ mediaDark.addEventListener('change', () => {
 
 // ---------- Toast ----------
 let toastTimer = null;
-function showToast(msg, actionLabel = null, onAction = null) {
+/** `actions` are the buttons, as `[label, run]`. `title` is what the message shows on hover. */
+function showToast(msg, actions = [], title = '') {
   toastMsgEl.textContent = msg;
-  if (actionLabel && onAction) {
-    toastActionEl.textContent = actionLabel;
-    toastActionEl.classList.remove('hidden');
-    toastActionEl.onclick = () => {
+  toastMsgEl.title = title;
+  toastActionsEl.replaceChildren(...actions.map(([label, run]) => {
+    const button = document.createElement('button');
+    button.className = 'toast-action';
+    button.textContent = label;
+    button.onclick = () => {
       toastEl.classList.add('hidden');
-      onAction();
+      run();
     };
-  } else {
-    toastActionEl.classList.add('hidden');
-    toastActionEl.onclick = null;
-  }
+    return button;
+  }));
   toastEl.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), actionLabel ? 5000 : 1900);
+  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), actions.length ? 5000 : 1900);
 }
 
 // ---------- Editor ----------
@@ -434,8 +435,11 @@ async function exportPdf({ quick = false } = {}) {
   try {
     const res = await invoke('export_pdf_file', { html, outputPath: destPath });
     if (res.ok && res.path) {
-      const kb = res.bytes ? `${Math.round(res.bytes / 1024)} KB` : '';
-      showToast(`PDF saved ${kb ? `(${kb})` : ''}`, 'Open PDF', () => openPathWithOS(res.path));
+      const size = res.bytes ? ` (${Math.round(res.bytes / 1024)} KB)` : '';
+      showToast(`PDF saved in ${folderName(res.path)}${size}`, [
+        ['Open PDF', () => openPathWithOS(res.path)],
+        [REVEAL_LABEL, () => revealPath(res.path)],
+      ], res.path);
     } else if (res.fallbackPrint) {
       showToast(res.message || 'Opening print dialog…');
       window.print();
@@ -463,7 +467,7 @@ async function exportHtml() {
   });
   try {
     await invoke('save_html_file', { html, outputPath: picked });
-    showToast('HTML saved', 'Open', () => openPathWithOS(picked));
+    showToast('HTML saved', [['Open', () => openPathWithOS(picked)]]);
   } catch (err) {
     showToast(`HTML export failed: ${err}`);
   }
@@ -1584,6 +1588,11 @@ btnExplorerFilterClear?.addEventListener('click', () => {
 const TREE_ROW = '.tree-file, .tree-folder-label';
 const isMac = /Mac/i.test(navigator.userAgent);
 const TRASH_NAME = /Win/i.test(navigator.userAgent) ? 'Recycle Bin' : 'Trash';
+const REVEAL_LABEL = isMac ? 'Reveal in Finder' : 'Show in file manager';
+
+function revealPath(path) {
+  return invoke('reveal_path', { path }).catch((err) => showToast(String(err)));
+}
 
 function prepareTreeRow(row, entry) {
   row.tabIndex = -1;
@@ -1702,7 +1711,7 @@ function startRename(row) {
       }
       followMovedPath(path, next);
       await revealInTree(next, { focus: !left });
-      if (next !== path) showToast(`Renamed to ${baseName(next)}`, 'Undo', () => putBack(next, path));
+      if (next !== path) showToast(`Renamed to ${baseName(next)}`, [['Undo', () => putBack(next, path)]]);
     },
   });
 }
@@ -1713,7 +1722,7 @@ async function moveEntry(path, dir) {
     if (next === path) return;
     followMovedPath(path, next);
     await revealInTree(next);
-    showToast(`Moved ${baseName(next)} to ${baseName(dir)}`, 'Undo', () => putBack(next, path));
+    showToast(`Moved ${baseName(next)} to ${baseName(dir)}`, [['Undo', () => putBack(next, path)]]);
   } catch (err) {
     showToast(String(err));
   }
@@ -1745,7 +1754,7 @@ async function trashEntry({ path, name, folder }) {
     state.explorerSelected = '';
     await revealInTree('');
     explorerTreeEl.focus({ preventScroll: true });
-    if (place) showToast(`Moved ${name} to the ${TRASH_NAME}`, 'Undo', () => putBack(place, path));
+    if (place) showToast(`Moved ${name} to the ${TRASH_NAME}`, [['Undo', () => putBack(place, path)]]);
     else showToast(`Moved ${name} to the ${TRASH_NAME}`);
   } catch (err) {
     showToast(String(err));
@@ -1790,7 +1799,7 @@ function showTreeMenu(row, x, y) {
     ...(folder ? [] : [{ label: 'Duplicate', run: () => duplicateEntry(path) }]),
     { label: 'Move to…', run: () => pickFolderAndMove(path) },
     null,
-    { label: isMac ? 'Reveal in Finder' : 'Show in file manager', run: () => invoke('reveal_path', { path }).catch((err) => showToast(String(err))) },
+    { label: REVEAL_LABEL, run: () => revealPath(path) },
     { label: 'Copy path', run: () => copyPath(path) },
     null,
     { label: `Move to ${TRASH_NAME}`, hint: isMac ? '⌘⌫' : 'Del', danger: true, run: () => trashEntry(entry) },

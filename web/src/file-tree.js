@@ -11,6 +11,14 @@ export function remapPath(path, from, to) {
   return p.startsWith(`${f}/`) ? `${clean(to)}${p.slice(f.length)}` : path;
 }
 
+/** The name of the folder that `path` is in; the whole folder path when it has no name (`/`, `C:/`). */
+export function folderName(path) {
+  const p = clean(path);
+  const dir = p.slice(0, p.lastIndexOf('/') + 1);
+  const name = clean(dir).split('/').pop();
+  return !name || name.endsWith(':') ? dir : name;
+}
+
 /** How much of a name to select for renaming: a file name without its extension, a whole folder name. */
 export function renameSelectionEnd(name, isFolder) {
   const dot = name.lastIndexOf('.');

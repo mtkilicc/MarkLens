@@ -1073,7 +1073,11 @@ html[data-theme="dark"] .app:not(.a4-mode) .mermaid-block {
   font-weight: 500;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
   z-index: 1100;
+  max-width: min(560px, calc(100vw - 40px));
 }
+#toast-msg { min-width: 0; overflow-wrap: anywhere; }
+.toast-actions { display: flex; flex: none; gap: 6px; }
+.toast-actions:empty { display: none; }
 .toast-action {
   border: 1px solid color-mix(in srgb, var(--bg) 35%, transparent);
   background: transparent;
